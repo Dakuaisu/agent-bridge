@@ -89,6 +89,36 @@ def test_no_reset_in_text() -> None:
     assert parse_reset("resets 9:40pm (Not/AZone)", datetime(2026, 10, 2, tzinfo=IST)) is None
 
 
+@pytest.mark.parametrize("duration", ["1h30m5s", "1 hour, 30 mins and 5 seconds"])
+def test_compound_relative_reset(duration: str) -> None:
+    now = datetime(2026, 10, 2, 12, 0, tzinfo=IST)
+    assert parse_reset(f"resets in {duration}", now) == now + timedelta(hours=1, minutes=30, seconds=5)
+
+
+def test_zero_relative_reset_is_immediate() -> None:
+    now = datetime(2026, 10, 2, 12, 0, tzinfo=IST)
+    assert parse_reset("resets in 0s", now) == now
+
+
+@needs_tz
+@pytest.mark.parametrize("date_time", ["Feb 30, 2pm", "Oct 0, 2pm", "Octopus 8, 2pm", "0pm", "13am", "12:60pm"])
+def test_invalid_calendar_reset_is_ignored(date_time: str) -> None:
+    now = datetime(2026, 10, 6, 12, 0, tzinfo=IST)
+    assert parse_reset(f"resets {date_time} (Asia/Kolkata)", now) is None
+
+
+@needs_tz
+def test_invalid_calendar_reset_can_fall_back_to_retry_after() -> None:
+    now = datetime(2026, 10, 6, 12, 0, tzinfo=IST)
+    assert parse_reset("resets Feb 30, 2pm (Asia/Kolkata); retry-after: 60", now) == now + timedelta(minutes=1)
+
+
+@needs_tz
+def test_dated_reset_can_roll_into_the_new_year() -> None:
+    now = datetime(2026, 12, 31, 12, 0, tzinfo=IST)
+    assert parse_reset("resets January 2, 2pm (Asia/Kolkata)", now) == datetime(2027, 1, 2, 14, 0, tzinfo=IST)
+
+
 @pytest.mark.parametrize(
     ("text", "kind"),
     [

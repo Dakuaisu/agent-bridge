@@ -41,6 +41,23 @@ def test_format_duration() -> None:
     assert format_duration(90) == "90s"
 
 
+@pytest.mark.parametrize("value", ["0", "'0s'", "'0h0m'"])
+def test_explicit_zero_caps_are_not_replaced_by_defaults(repo: Path, value: str) -> None:
+    cfg = load_config(write(repo, f"version = 1\n[waits]\nmax = {value}\n[budget]\nmax_wall_time = {value}\n"))
+    assert cfg.wait_max == 0
+    assert cfg.budget.max_wall_time == 0
+
+
+@pytest.mark.parametrize(
+    ("table", "key"), [("project", "verify_timeout"), ("builder", "timeout"), ("supervisor", "timeout"), ("planner", "timeout")],
+)
+def test_zero_execution_timeout_is_rejected(repo: Path, table: str, key: str) -> None:
+    text = f"version = 1\n[{table}]\n{key} = '0s'\n"
+    with pytest.raises(ConfigError) as err:
+        load_config(write(repo, text))
+    assert err.value.problems == [f"{table}.{key}: must be positive; got 0"]
+
+
 def test_minimal_config_gets_the_documented_defaults(repo: Path) -> None:
     cfg = load_config(write(repo, "version = 1\n"))
     assert cfg.project.name == "repo"

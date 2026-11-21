@@ -16,10 +16,11 @@ if pgrep -fl "tools/bridge.py" >/dev/null; then
   echo "SKIPPED: a tools/bridge.py process is running:"; pgrep -fl "tools/bridge.py"; exit 3
 fi
 
-stamp="$(date +%Y%m%d-%H%M%S)"
-repo="/tmp/agent-bridge-smoke-$engine-$stamp"
-state="/tmp/agent-bridge-smoke-state-$stamp"
-mkdir -p "$repo" "$state"
+repo="$(mktemp -d "/tmp/agent-bridge-smoke-$engine.XXXXXX")" || exit 2
+# Keep the external state away from both the repo and the builder's writable temp folders.
+state_parent="$HOME/.local/state"
+mkdir -p "$state_parent" || exit 2
+state="$(mktemp -d "$state_parent/agent-bridge-smoke.XXXXXX")" || exit 2
 git -C "$repo" init -q
 git -C "$repo" config user.name "Smoke Test"
 git -C "$repo" config user.email "smoke@example.invalid"
@@ -28,6 +29,7 @@ run() { env -u ANTHROPIC_API_KEY "$bridge" "$@" --repo "$repo" </dev/null; }
 
 idea="A Python module wordcount.py with one function count_words(text: str) -> int that counts whitespace-separated words, and a pytest file test_wordcount.py with three tests. Nothing else: no packaging, no CLI."
 echo "== repo: $repo"
+echo "== XDG_STATE_HOME: $state"
 echo "== 1. new (stops at the planner's questions without a terminal)"
 run new "$idea" --planner "$engine:$model" --supervisor "$engine:$model" --builder "$engine:$model"; echo "exit=$?"
 echo "== 2. say: use your recommendations (the planner drafts the contract)"
@@ -40,4 +42,4 @@ echo "== 5. sessions created (delete only these, by exact id, after checking the
 cat "$repo/.bridge/sessions.json" 2>/dev/null
 echo
 echo "repo=$repo"
-echo "state=$state"
+echo "XDG_STATE_HOME=$state"

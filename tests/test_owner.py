@@ -89,6 +89,36 @@ def test_open_items_cover_every_format(tmp_path: Path) -> None:
     assert not any(ident in ("F-60", "F-61", "OPEN-003") for ident, _ in found)
 
 
+def test_ledger_requires_explicit_completed_owner_review(tmp_path: Path) -> None:
+    path = tmp_path / "DECISIONS.md"
+    path.write_text(
+        "## DEC-001 AUTONOMOUS DECISION: still open\n- Status: UNRESOLVED\n"
+        "## DEC-002 AUTONOMOUS DECISION: waiting\n- Owner review: pending\n"
+        "## DEC-003 AUTONOMOUS DECISION: waiting\n- Status: pending owner decision\n"
+        "## DEC-004 AUTONOMOUS DECISION: settled\n- Status: APPROVED by the owner\n"
+        "## DEC-005 AUTONOMOUS DECISION: settled\n- Owner review: accepted (D5)\n"
+        "## DEC-006 AUTONOMOUS DECISION: settled\n- Status: RESOLVED (was autonomous)\n"
+    )
+    assert [item.ident for item in owner.ledger_items(path)] == ["DEC-001", "DEC-002", "DEC-003"]
+
+
+def test_open_items_use_status_and_keep_escaped_pipes(tmp_path: Path) -> None:
+    path = tmp_path / "OPEN.md"
+    path.write_text(
+        "## OPEN-001 OWNER-BLOCKED\n- Status: UNRESOLVED\n"
+        "## OPEN-002 OWNER-BLOCKED\n- Status: RESOLVED (by the owner)\n"
+        "## OPEN-003 Task referencing resolved labels\n- Status: OWNER-BLOCKED\n\n"
+        "ID | Finding\n--- | ---\n"
+        r"F-41 | OWNER-BLOCKED: unresolved A \| B" "\n"
+        "| F-42 | RESOLVED: was OWNER-BLOCKED\n"
+        "F-43 | OPEN: see OWNER-BLOCKED notes |\n"
+        r"| F-44 | OWNER-BLOCKED: ends with \|" "\n"
+    )
+    items = owner.open_items(path)
+    assert [item.ident for item in items] == ["OPEN-001", "OPEN-003", "F-41", "F-44"]
+    assert [item.title for item in items[-2:]] == ["unresolved A | B", "ends with |"]
+
+
 def test_todo_and_template(tmp_path: Path) -> None:
     (tmp_path / "L.md").write_text(LEDGER)
     (tmp_path / "O.md").write_text(OPEN)

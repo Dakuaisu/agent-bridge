@@ -12,18 +12,21 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge import contract, registry
-from agent_bridge.config import ENGINES, ROLES
+from agent_bridge.config import CLAUDE_EFFORTS, ENGINES, ROLES
 from agent_bridge.live import render_event
 from agent_bridge.protocol import display_token
 from agent_bridge.tui import draw as D
 from agent_bridge.tui import theme as T
 from agent_bridge.tui.canvas import Canvas
+from agent_bridge.tui.input import InputDecoder
+from agent_bridge.tui.input import _bursts as _bursts
 from agent_bridge.tui.jobs import Job, Runner, payload
 from agent_bridge.tui.modals import (
     Button,
@@ -77,7 +80,7 @@ DASHBOARD
   o      the owner to-do: decisions to review, OWNER-BLOCKED items
   p      the owner-review report
   l      logs: transcript, alerts, console, events
-  e      change engines and models (Claude Code, opencode) per role
+  e      change engines, models and effort (Claude Code, opencode) per role
   ↑ ↓ PgUp PgDn   scroll the stream; End follows it live again
   w      wrap long stream lines
   :      every command (also ctrl-p)
@@ -87,6 +90,7 @@ DASHBOARD
 
 FORMS
   tab or ↓ next field · ctrl-s submit · ctrl-e edit the text in $EDITOR · esc cancel
+  ← → or h/l change a choice · in Engines, default clears the selected role's effort
 
 VIEWERS
   ↑ ↓ scroll · tab switch file · / search · n next match · e edit in $EDITOR · w wrap · esc close
@@ -202,10 +206,8 @@ class App:
         """A burst of typed characters (a paste) goes into the focused text field as text: a tab or a newline in it
         must not move the focus or submit the form."""
         self.dirty = True
-        if self.modals and hasattr(self.modals[-1], "paste") and self.modals[-1].paste(text):
-            return
-        for ch in text:
-            self.key(keyname(ch))
+        if self.modals and hasattr(self.modals[-1], "paste"):
+            self.modals[-1].paste(text)
 
     def animating(self) -> bool:
         return bool(time.monotonic() < self.splash_until or self.snap.holder or self.runner.jobs or self.toast_items or self.rows and any(r.holder for r in self.rows))
@@ -430,7 +432,7 @@ class App:
     # ------------------------------------------------------------- availability
 
     def why_config(self) -> str | None:
-        return None if self.snap.configured else "there is no agent-bridge project here"
+        return self.snap.error or (None if self.snap.configured else "there is no agent-bridge project here")
 
     def why_busy(self) -> str | None:
         return "a command for this project is still starting" if self.runner.busy(self.repo) and not self.snap.holder else None
@@ -676,16 +678,45 @@ class App:
     def approve_plan(self) -> None:
         repo = str(self.repo)
         summary = self.snap.plan_summary.strip() or "The planner wrote the contract files."
-        body = summary + "\n\nApprove and build starts the loop now and runs until PROJECT COMPLETE or a pause."
+        body = "Approve + 1 runs one exchange. Approve only records the plan without starting. More... offers unlimited and the plan.\n\n" + summary
+
+        def unlimited(modal: Confirm, app: App) -> None:
+            app.close(modal)
+            app.push(
+                Confirm(
+                    "APPROVE AND RUN UNLIMITED",
+                    "Approve and run without an exchange limit, until PROJECT COMPLETE or a pause?",
+                    [
+                        Button("Cancel", lambda m, a: a.close(m)),
+                        Button("Run unlimited", lambda m, a: (a.close(m), a.launch("approve", ["approve", "--forever", "--repo", repo], starts=True))),
+                    ],
+                    accent=213,
+                )
+            )
+
+        def more(modal: Confirm, app: App) -> None:
+            app.close(modal)
+            app.push(
+                Confirm(
+                    "MORE APPROVAL OPTIONS",
+                    "Choose unlimited execution, read the plan, or go back.",
+                    [
+                        Button("Unlimited", unlimited),
+                        Button("Read plan", lambda m, a: (a.close(m), a.act_plan())),
+                        Button("Back", lambda m, a: (a.close(m), a.approve_plan())),
+                    ],
+                    accent=213,
+                )
+            )
+
         self.push(
             Confirm(
                 "APPROVE THE PLAN",
                 body,
                 [
-                    Button("Approve and build", lambda m, a: (a.close(m), a.launch("approve", ["approve", "--repo", repo], starts=True))),
+                    Button("Approve + 1", lambda m, a: (a.close(m), a.launch("approve", ["approve", "--loop", "1", "--repo", repo], starts=True))),
                     Button("Approve only", lambda m, a: (a.close(m), a.launch("approve", ["approve", "--no-run", "--repo", repo]))),
-                    Button("Read the plan", lambda m, a: (a.close(m), a.act_plan())),
-                    Button("Cancel", lambda m, a: a.close(m)),
+                    Button("More...", more),
                 ],
                 accent=213,
                 width=84,
@@ -843,7 +874,7 @@ class App:
         self.launch("check", ["check", "--repo", str(self.repo)], then=show)
 
     def act_engines(self) -> None:
-        """Change the engine and model of any role (agent-bridge engines), starting from the current setup."""
+        """Change role engines, models and effort, starting from the current setup."""
         if not self.guard(self.why_engines):
             return
         cfg = self.snap.cfg
@@ -852,6 +883,14 @@ class App:
         presets = [(label, roles) for label, roles in PRESETS if roles is not None]
         preset = ChoiceField("Engines", ["Edit the roles below", *(label for label, _ in presets)])
         fields = {r: LineField(r.capitalize(), current[r], when=lambda: preset.index == 0) for r in ROLES}
+        current_efforts = {r: cfg.role(r).variant or "default" for r in ROLES}
+        effort_labels = {"planner": "Planner eff.", "supervisor": "Superv. eff.", "builder": "Builder eff."}
+        efforts = {}
+        for role in ROLES:
+            options = ["default", *CLAUDE_EFFORTS]
+            if current_efforts[role] not in options:
+                options.append(current_efforts[role])
+            efforts[role] = ChoiceField(effort_labels[role], options, index=options.index(current_efforts[role]))
 
         def chosen() -> dict[str, str]:
             if preset.index == 0:
@@ -879,10 +918,12 @@ class App:
                 if not sep or engine not in ENGINES or not model:
                     form.error = f"{role}: write ENGINE:MODEL, with ENGINE one of {', '.join(ENGINES)}"
                     return
-            if roles == current:
+            changed_efforts = {r: field.value for r, field in efforts.items() if field.value != current_efforts[r]}
+            if roles == current and not changed_efforts:
                 form.error = "nothing changed"
                 return
             argv = ["engines", *[x for r in ROLES for x in (f"--{r}", roles[r])]]
+            argv += [x for r, value in changed_efforts.items() for x in (f"--{r}-effort", value)]
             if port.visible() and port.value.strip():
                 if not port.value.strip().isdigit():
                     form.error = "the opencode port is a number"
@@ -899,7 +940,7 @@ class App:
         self.push(
             Form(
                 "CHANGE ENGINES",
-                [preset, *fields.values(), port, note],
+                [preset, *fields.values(), NoteField("Effort: ←/→ or h/l to choose; default clears. A model change may reset unchanged effort.", T.DIM), *efforts.values(), port, note],
                 [Button("Change", go), Button("Cancel", lambda f, a: a.close(f))],
                 width=96,
                 accent=87,
@@ -1010,8 +1051,9 @@ class App:
             def after(job: Job) -> str | None:
                 if job.code != 0:
                     return None
-                app.open(root)
-                app.launch("check", ["check", "--repo", str(root)], then=self.after_check)
+                if app.repo == root:
+                    app.open(root)
+                app.launch("check", ["check", "--repo", str(root)], cwd=root, then=self.after_check)
                 return "✓ wrote bridge.toml; checking the setup"
 
             app.close(form)
@@ -1053,10 +1095,18 @@ class App:
 
     def after_check(self, job: Job) -> str | None:
         actions = []
-        if self.snap.state.contract is None and self.snap.contract_files:
-            actions.append(("a", "adopt the contract", lambda v, a: (a.close(v), a.act_approve())))
-        self.push(Viewer([Tab("agent-bridge check", job.output, kind="log")], title="SETUP CHECK", actions=actions))
-        return "✓ setup check passed: a adopts the contract" if job.code == 0 else None
+        if self.repo == job.cwd and self.snap.state.contract is None and self.snap.contract_files:
+            def adopt(viewer: Viewer, app: App) -> None:
+                if app.repo == job.cwd:
+                    app.close(viewer)
+                    app.act_approve()
+                else:
+                    app.toast("switch back to the checked project to adopt its contract", "warn")
+
+            actions.append(("a", "adopt the contract", adopt))
+        title = "SETUP CHECK" if self.repo == job.cwd else f"SETUP CHECK · {tilde(job.cwd)}"
+        self.push(Viewer([Tab("agent-bridge check", job.output, kind="log")], title=title, actions=actions))
+        return ("✓ setup check passed: a adopts the contract" if actions else "✓ setup check passed") if job.code == 0 else None
 
     def act_add_folder(self) -> None:
         folder = LineField("Folder", "", placeholder="~/src/my-project")
@@ -1090,7 +1140,7 @@ class App:
             Command("Logs", "l", lambda a: a.act_logs(), self.why_config, "transcript console events alerts"),
             Command("Check the setup (no model calls)", "c", lambda a: a.act_check(), self.why_config, "check doctor"),
             Command("Record phases finished before agent-bridge", "", lambda a: a.act_phases(), self.why_phases, "phase done migration"),
-            Command("Change engines and models", "e", lambda a: a.act_engines(), self.why_engines, "engine model opencode claude backend"),
+            Command("Change engines, models and effort", "e", lambda a: a.act_engines(), self.why_engines, "engine model effort opencode claude backend"),
             Command("Fresh builder session", "", lambda a: a.act_fresh("builder"), self.why_fresh, "pin rotate"),
             Command("Fresh supervisor session", "", lambda a: a.act_fresh("supervisor"), self.why_fresh, "pin rotate"),
             Command("Fresh planner session", "", lambda a: a.act_fresh("planner"), self.why_fresh, "pin rotate"),
@@ -1193,6 +1243,15 @@ class Screen:
                     self.win.addstr(y, x, text, self.colors.attr(style))
                 except curses.error:
                     pass
+            # Rewrite wide bases before their marks: curses versions differ on combining-mark support.
+            for x, cell in enumerate(cv.chars[y][:-1]):
+                if len(cell) > 1 and cv.chars[y][x + 1] == "":
+                    attr = self.colors.attr(cv.styles[y][x])
+                    for col, text in ((x, cell[0]), (x + 1, cell[1:])):
+                        try:
+                            self.win.addstr(y, col, text, attr)
+                        except curses.error:
+                            pass
         try:
             if cv.cursor:
                 curses.curs_set(1)
@@ -1214,9 +1273,11 @@ def _read_key(win: Any) -> str | int | None:
 
 def _suspend(screen: Screen) -> None:
     curses.def_prog_mode()
+    _bracketed_paste(False)
     curses.endwin()
     os.kill(os.getpid(), signal.SIGTSTP)
     curses.reset_prog_mode()
+    _bracketed_paste(True)
     screen.invalidate()
 
 
@@ -1239,6 +1300,7 @@ def _run_editor(screen: Screen, app: App) -> None:
     else:
         path = Path(target)
     curses.def_prog_mode()
+    _bracketed_paste(False)
     curses.endwin()
     try:
         subprocess.run([*command, str(path)])
@@ -1246,6 +1308,7 @@ def _run_editor(screen: Screen, app: App) -> None:
         app.toast(f"cannot start the editor `{command[0]}`: {e}", "bad")
     finally:
         curses.reset_prog_mode()
+        _bracketed_paste(True)
         screen.invalidate()
     if tmp is not None:
         if then:
@@ -1255,29 +1318,20 @@ def _run_editor(screen: Screen, app: App) -> None:
         then()
 
 
-def _bursts(keys: list[str | int]) -> list[str | int | tuple[str, str]]:
-    """Runs of three or more text characters read in one go (a paste) become one ("paste", text) item."""
-    out: list[str | int | tuple[str, str]] = []
-    run: list[str] = []
-
-    def flush() -> None:
-        if len(run) >= 3:
-            out.append(("paste", "".join(run)))
-        else:
-            out.extend(run)
-        run.clear()
-
-    for k in keys:
-        if isinstance(k, str) and (k.isprintable() or k in ("\t", "\n", "\r")) and len(k) == 1:
-            run.append(k)
-        else:
-            flush()
-            out.append(k)
-    flush()
-    return out
+def _bracketed_paste(enabled: bool) -> None:
+    sys.stdout.write("\x1b[?2004h" if enabled else "\x1b[?2004l")
+    sys.stdout.flush()
 
 
 def loop(stdscr: Any, app: App) -> None:
+    _bracketed_paste(True)
+    try:
+        _loop(stdscr, app)
+    finally:
+        _bracketed_paste(False)
+
+
+def _loop(stdscr: Any, app: App) -> None:
     curses.raw()
     curses.noecho()
     stdscr.keypad(True)
@@ -1290,6 +1344,7 @@ def loop(stdscr: Any, app: App) -> None:
     except curses.error:
         pass
     screen = Screen(stdscr)
+    decoder = InputDecoder()
     stdscr.timeout(40)
     drawn = 0.0
     while not app.quit:
@@ -1303,16 +1358,18 @@ def loop(stdscr: Any, app: App) -> None:
             drawn, app.dirty = now, False
         k = _read_key(stdscr)
         if k is None:
-            continue
-        keys = [k]
-        stdscr.timeout(0)
-        while len(keys) < 65536:
-            more = _read_key(stdscr)
-            if more is None:
-                break
-            keys.append(more)
-        stdscr.timeout(40)
-        for raw in _bursts(keys):
+            events = decoder.flush()
+        else:
+            keys = [k]
+            stdscr.timeout(0)
+            while len(keys) < 65536:
+                more = _read_key(stdscr)
+                if more is None:
+                    break
+                keys.append(more)
+            stdscr.timeout(40)
+            events = decoder.feed(keys)
+        for raw in events:
             if isinstance(raw, tuple):
                 app.paste(raw[1])
                 if app.editor:

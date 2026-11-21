@@ -319,5 +319,5 @@ showed the same for `.bridge/plan/changes/`: approval applied whatever edits tha
 - **A builder running an owner command** (`agent-bridge say`, `approve`, `decide`, `engines`, `init`,
   `new`, `pin`, `stop`) is logged as `DANGER COMMAND`. An unsandboxed builder can still do anything the
   owner can; the log only makes it visible.
-- **The rest of `.bridge/`** stays in the repo for now (OPEN-006).
-
+- **The rest of `.bridge/`** stayed in the repo at the time. The later
+  [protected state upgrade](MIGRATION.md#protected-state-upgrade) moved `state.json` and `lock`.

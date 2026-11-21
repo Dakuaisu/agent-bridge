@@ -16,9 +16,10 @@ from agent_bridge.backends.base import READ_ONLY_BY_INSTRUCTION, READ_ONLY_ENFOR
 from agent_bridge.config import CONFIG_NAME, ROLES, Config, ConfigError, load_config
 from agent_bridge.engine import State
 from agent_bridge.planner import load_questions
+from agent_bridge.protocol import parse_planner
 from agent_bridge.repo import Repo
-from agent_bridge.report import review_entries
-from agent_bridge.statedir import StateDir, lock_holder, read_json
+from agent_bridge.report import review_warnings
+from agent_bridge.statedir import StateDir, control_dir, lock_holder, read_json
 from agent_bridge.tui.text import one_line
 
 PLANNER_PHASES = ("PLANNING", "DRAFTING", "REPLANNING")
@@ -33,6 +34,7 @@ STATUS_LABEL = {
     "review": "PLAN REVIEW",
     "answers": "NEEDS ANSWERS",
     "idle": "IDLE",
+    "state error": "STATE ERROR",
     "new": "NO PROJECT",
 }
 
@@ -230,6 +232,8 @@ class Snapshot:
 
     @property
     def status(self) -> str:
+        if self.configured and self.error:
+            return "state error"
         return status_of(self.state, self.holder, self.configured)
 
     @property
@@ -252,12 +256,13 @@ class ProjectWatcher:
         top = Repo(self.folder).toplevel() if self.folder.is_dir() else None
         self.repo = Path(top).resolve() if top else None
         self.root = self.repo or self.folder
-        self.sd = StateDir(self.root)
+        self._sd: StateDir | None = None
         self.cfg_path = self.root / CONFIG_NAME
         self._stamp: dict[str, Any] = {}
         self._cfg: Config | None = None
         self._cfg_error: str | None = None
         self._state = State()
+        self._state_error: str | None = None
         self._ino: int | None = None
         self._offset = 0
         self._partial = b""
@@ -271,6 +276,13 @@ class ProjectWatcher:
         self._cache: dict[str, Any] = {}
         root = str(self.root)
         self._prefixes = sorted({root + "/", root.removeprefix("/private") + "/"}, key=len, reverse=True)
+
+    @property
+    def sd(self) -> StateDir:
+        repo = self._cfg.project.repo if self._cfg else self.root
+        if self._sd is None or self._sd.repo != repo:
+            self._sd = StateDir(repo)
+        return self._sd
 
     def _rel(self, text: str) -> str:
         for prefix in self._prefixes:
@@ -351,6 +363,7 @@ class ProjectWatcher:
     def refresh(self) -> Snapshot:
         snap = Snapshot(folder=self.folder, repo=self.repo, root=self.root, name=self.root.name)
         if self._changed("config", self.cfg_path):
+            old_repo = self._cfg.project.repo if self._cfg else None
             self._cfg, self._cfg_error = None, None
             self._cache.pop("roles", None)
             if self.cfg_path.exists():
@@ -360,6 +373,16 @@ class ProjectWatcher:
                     self._cfg_error = "; ".join(getattr(e, "problems", None) or [str(e)])
                 except (OSError, ValueError) as e:
                     self._cfg_error = str(e)
+            new_repo = self._cfg.project.repo if self._cfg else None
+            if old_repo != new_repo:
+                self._stamp.clear()
+                self._changed("config", self.cfg_path)
+                self._cache.clear()
+                self._ino, self._open_turn = None, None
+                self._last_launch, self._last_event = None, None
+                self._context.clear()
+                self._doing.clear()
+                self.lines.clear()
         cfg = snap.cfg = self._cfg
         snap.configured = cfg is not None
         snap.error = self._cfg_error
@@ -368,12 +391,23 @@ class ProjectWatcher:
             snap.contract_files = cfg.project.prd.exists() and cfg.project.rules[0].exists()
         else:
             snap.contract_files = (self.root / "docs" / "PRD.md").exists() and (self.root / "CLAUDE.md").exists()
-        snap.legacy = (self.sd.root / "session").exists() and not self.sd.state.exists()
-        if self._changed("state", self.sd.state):
+            snap.legacy = (self.root / ".bridge" / "session").exists() and not (control_dir(self.root) / "state.json").exists()
+            return snap
+        try:
+            sd = self.sd
+        except OSError as e:
+            snap.error = str(e)
+            return snap
+        snap.legacy = (sd.root / "session").exists() and not sd.state.exists()
+        if self._changed("state", sd.state):
+            self._state_error = None
             try:
-                self._state = State.load(self.sd.state)
-            except (OSError, ValueError, TypeError):
-                pass
+                self._state = State.load(sd.state)
+            except (OSError, ValueError, TypeError) as e:
+                self._state_error = str(e)
+        if self._state_error:
+            snap.error = self._state_error
+            return snap
         st = snap.state = self._state
         try:
             snap.holder = lock_holder(self.sd.lock)
@@ -384,7 +418,7 @@ class ProjectWatcher:
         snap.last_event = self._last_event
         if self._changed("review", self.sd.review_log) or self._cache.get("launch") != self._last_launch:
             self._cache["launch"] = self._last_launch
-            self._cache["warnings"] = review_entries(self.sd.review_log, self._last_launch)
+            self._cache["warnings"] = review_warnings(self.sd.review_log, self._last_launch)
         snap.warnings = self._cache.get("warnings", [])
         changes_dir = self.sd.plan / "changes"
         if self._changed("changes", changes_dir):
@@ -500,6 +534,36 @@ def phase_track(prd_text: str, st: State) -> list[tuple[str, str]]:
 # ----------------------------------------------------------------- what to do next
 
 
+@dataclass(frozen=True, slots=True)
+class PlanningAction:
+    banner: str
+    summary: str
+    keys: tuple[tuple[str, str], ...]
+
+
+def planning_action(s: Snapshot) -> PlanningAction | None:
+    if not s.configured or s.error:
+        return None
+    st = s.state
+    if awaiting_answers(st):
+        pause = st.pause or {}
+        if st.phase != "PAUSED" or pause.get("resume") == "INTERVIEW":
+            questions = (st.planning or {}).get("questions") or []
+            count = len(questions) if questions else len(parse_planner(f"QUESTIONS:\n{s.questions}").questions)
+            summary = f"{count} planner question{'s' * (count != 1)}" if count else "Planner waiting for answers"
+        else:
+            summary = "Planning paused: answer planner"
+        if st.phase == "PAUSED":
+            detail = one_line(pause.get("detail", ""))[:160]
+            if pause.get("resume") == "INTERVIEW":
+                summary += " (paused)"
+            return PlanningAction(f"Planning paused: {detail} «i» answers the planner.", summary, (("i", "answer"),))
+        return PlanningAction("The planner is waiting for your answers. «i» to answer.", summary, (("i", "answer"),))
+    if st.phase == "PLAN_REVIEW":
+        return PlanningAction("The plan is ready. «v» to read it, «a» to approve and build.", "Plan ready for review", (("v", "read"), ("a", "approve")))
+    return None
+
+
 def next_step(s: Snapshot, starting: bool = False) -> tuple[str, str]:
     """One sentence for the owner, with «k» marking keys, and a tone: info, warn, bad or good."""
     st = s.state
@@ -511,14 +575,13 @@ def next_step(s: Snapshot, starting: bool = False) -> tuple[str, str]:
             return "This repo has a PRD and a CLAUDE.md. «i» sets it up for agent-bridge.", "info"
         where = "a git repo is created" if s.repo is None else "in this repo"
         return f"No agent-bridge project here. «n» plans a new one ({where}). «^A» shows all projects.", "info"
+    if s.error:
+        return one_line(s.error), "bad"
     if starting and not s.holder:
         return "Starting…", "info"
-    if awaiting_answers(st):
-        if st.phase == "PAUSED":
-            return f"Planning paused: {one_line(pause.get('detail', ''))[:160]} «i» answers the planner.", "warn"
-        return "The planner is waiting for your answers. «i» to answer.", "warn"
-    if st.phase == "PLAN_REVIEW":
-        return "The plan is ready. «v» to read it, «a» to approve and build.", "warn"
+    action = planning_action(s)
+    if action:
+        return action.banner, "warn"
     waiting = s.waiting_changes
     if waiting:
         ids = ", ".join(c.get("id", "?") for c in waiting)
@@ -581,11 +644,18 @@ def summarize(repo: Path, name: str, *, here: bool = False) -> ProjectRow:
     repo = Path(repo)
     if not repo.is_dir():
         return ProjectRow(repo, name, "new", 0, None, None, "", missing=True, here=here)
-    sd = StateDir(repo)
+    cfg_path = repo / CONFIG_NAME
+    if not cfg_path.exists():
+        return ProjectRow(repo, name, "new", 0, None, None, "", here=here)
     try:
+        cfg = load_config(cfg_path)
+    except (ConfigError, OSError):
+        return ProjectRow(repo, name, "new", 0, None, None, "", here=here)
+    try:
+        sd = StateDir(cfg.project.repo)
         st = State.load(sd.state)
-    except (OSError, ValueError, TypeError):
-        st = State()
+    except (OSError, ValueError, TypeError) as e:
+        return ProjectRow(repo, name, "state error", 0, None, None, one_line(str(e)), here=here)
     try:
         holder = lock_holder(sd.lock)
     except OSError:
@@ -595,4 +665,4 @@ def summarize(repo: Path, name: str, *, here: bool = False) -> ProjectRow:
     except OSError:
         idle = None
     verdict = one_line((st.last_verdict or {}).get("text", ""))
-    return ProjectRow(repo, name, status_of(st, holder, (repo / CONFIG_NAME).exists()), st.exchange, holder, idle, verdict, here=here)
+    return ProjectRow(repo, name, status_of(st, holder, True), st.exchange, holder, idle, verdict, here=here)

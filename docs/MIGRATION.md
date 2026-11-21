@@ -16,7 +16,7 @@ stopped.
 
 | Old `.bridge/` file | Under agent-bridge |
 |---|---|
-| `session` | the builder session in `.bridge/state.json` (`init --adopt-legacy`, or `pin --builder ID`) |
+| `session` | the builder session in the [protected `state.json`](#protected-state-upgrade) (`init --adopt-legacy`, or `pin --builder ID`) |
 | `supervisor_session` | the supervisor session. agent-bridge sends it the new role text once (labels, SCOPE, WAIT, REPLAN), because the protocol changed |
 | `builder_last.md` | same name, same meaning. `--adopt-legacy` makes it the next report the supervisor reviews |
 | `unsent_reply.md` | `--adopt-legacy` makes it the next builder message, labelled `[supervisor] (saved by the old bridge when it stopped)`, unless `builder_last.md` is newer: then the old bridge ran past it and it is skipped. New unsent messages use the same file |
@@ -196,12 +196,11 @@ when it starts, so after changing it start a fresh one: `agent-bridge pin
 2. The old `tools/bridge.py` still works from the same folder. agent-bridge never edits
    `session`, `supervisor_session` or the kickoff files; it appends to the logs, and
    writes `builder_last.md` with the same meaning the old bridge expects.
-3. To remove agent-bridge's own files, delete `bridge.toml` and, in `.bridge/`:
-   `state.json`, `events.jsonl`, `sessions.json`, `lock`, `plan/`, `turns/`, `reports/`,
-   and any `report.md`, `owner_todo.md` or `PAUSED.md`. Also delete the repo's owner-only
-   folder under `~/.local/state/agent-bridge/repos/` (the repo's name and a hash), which
-   holds the inbox and the waiting plan changes. The ledger entries agent-bridge appended to
-   `docs/TRADEOFFS.md` stay; revert them with git if you want.
+3. Before removing agent-bridge, back up `bridge.toml`, the repo's `.bridge/` artifacts and its
+   [external control directory](#protected-state-upgrade). The latter holds `state.json`, `lock`,
+   the inbox and waiting plan changes; keep that backup if you might resume the project later.
+   The old bridge still uses its `.bridge/` session files, logs and builder report. The ledger
+   entries agent-bridge appended to `docs/TRADEOFFS.md` stay; revert them with git if you want.
 4. Revert `CLAUDE.md` with git if you applied `--write-rules`.
 
 ## 6. What happened on the FilingQA move (2026-10-06)
@@ -275,3 +274,51 @@ Steps 1, 3 and 7 of section 2 were not done then: there was no `docs/SUPERVISOR.
 - Sleeps for WAITs or usage limits.
 - `decide` (the owner round in section 3).
 - `project.verify` (not set), notifications and cost tracking, all added after the run.
+
+## Protected state upgrade
+
+Bridge-managed repository writes are constrained to the repository root, including
+`report --out` and review templates. Choose their destinations inside the repository.
+Managed write paths reject symlinked components and multiply-linked files; replace such paths
+with ordinary files or directories. A configured contract path that resolves to a regular
+file inside the repository remains supported.
+
+These checks cover bridge-managed filesystem operations, not editors, `git`, configured
+verification or notification commands, or agent subprocesses. They assume the repository and
+XDG state-home roots are trusted and cannot themselves be renamed or replaced concurrently.
+Use a separate OS user or container where stronger isolation is needed.
+The legacy `atomic_write_text` and contract helper APIs still allow an omitted root for
+compatibility; any new bridge-managed write must pass its trusted root explicitly.
+
+The authoritative `state.json` and single-instance `lock` now live in the per-repository
+control directory under `${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/repos/`, rather
+than in the repository's `.bridge/` directory. Existing state is not imported automatically:
+if the old state exists and the new one does not, the bridge stops instead of silently
+starting a new run. The CLI reports that manual migration is required, and the terminal UI
+shows a state error instead of showing a fresh project. This upgrade is separate from
+`init --adopt-legacy`, which imports files from `tools/bridge.py`.
+Stop every old bridge process before upgrading; old and new versions use
+different locks and must never run concurrently on the same repository.
+
+To resume an existing run, first back up and inspect `.bridge/state.json` and the other
+persisted artifacts. Treat them as untrusted if a builder could have modified them; only
+proceed after the owner has verified them. With the bridge stopped, run the following from
+the directory containing `bridge.toml`, using the Python where agent-bridge is installed.
+If using `--config`, substitute that config path. This uses the configured repository even
+if `project.repo` points elsewhere:
+
+```sh
+python -c 'from pathlib import Path; from agent_bridge.config import load_config; from agent_bridge.statedir import control_dir; print(control_dir(load_config(Path("bridge.toml")).project.repo))'
+```
+
+Create the printed directory with mode `700`, and copy the verified `.bridge/state.json`
+from the configured repository there as `state.json` with mode `600`. Do not overwrite an
+existing external `state.json`, and do not copy the old lock. Keep `.bridge/` for the existing
+logs, plans and other artifacts, and retain the backup until `agent-bridge status` shows the
+expected progress. Use the same absolute `XDG_STATE_HOME` and canonical repository location
+for the bridge and migration command; changing either can select a different directory.
+
+The control directory must be outside the repository. Unix permissions alone do not isolate
+processes running as the same user: place it outside every builder-writable sandbox root,
+including temporary directories and configured extra writable paths. An unsandboxed builder
+still runs with the owner's authority; use a separate OS user or container for isolation.

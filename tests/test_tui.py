@@ -242,7 +242,7 @@ def test_interview_answers_and_plan_approval(tmp_path: Path) -> None:
     app.key("a")
     assert isinstance(app.modals[-1], Confirm) and not any(isinstance(m, Viewer) for m in app.modals)
     app.key("enter")
-    assert last_argv(app) == ["approve", "--repo", str(app.repo)]
+    assert last_argv(app) == ["approve", "--loop", "1", "--repo", str(app.repo)]
 
 
 def test_new_project_and_init(tmp_path: Path) -> None:
@@ -359,12 +359,19 @@ def test_no_arguments_without_a_terminal_prints_help(capsys: pytest.CaptureFixtu
 
 
 @pytest.mark.parametrize("content", [b'{"projects": 5}', b'["x"]', b'{"projects": [5, {"repo": 3}]}', b"\xff\xfe{", b""])
-def test_registry_survives_a_malformed_file(tmp_path: Path, content: bytes) -> None:
-    registry.registry_path().parent.mkdir(parents=True, exist_ok=True)
-    registry.registry_path().write_bytes(content)
+def test_registry_survives_a_malformed_file_without_overwriting_it(tmp_path: Path, content: bytes) -> None:
+    path = registry.registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    registry.remember(tmp_path, "x")
     assert registry.projects() == []
+    assert [row.repo for row in app_for(tmp_path).project_rows()] == [tmp_path.resolve()]
+    assert path.read_bytes() == content
+
+    backup = path.rename(path.with_suffix(".corrupt"))
     registry.remember(tmp_path, "x")
     assert [p["name"] for p in registry.projects()] == ["x"]
+    assert backup.read_bytes() == content
 
 
 def test_registry_keeps_one_entry_per_resolved_repo(tmp_path: Path) -> None:

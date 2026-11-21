@@ -461,8 +461,8 @@ step.
    - `new` refuses if the contract files already exist. Existing files are adopted with
      `init` and `approve` (6.4), or changed with `decide` (6.7).
 2. **Engines.** The three roles' engines and models come from `--planner`, `--supervisor`
-   and `--builder` (`ENGINE:MODEL`), or the defaults (section 9). They are recorded in
-   `.bridge/state.json`, so the planner can start before `bridge.toml` exists.
+   and `--builder` (`ENGINE:MODEL`), or the defaults (section 9). `new` writes them
+   to `bridge.toml` before the planner starts.
 3. **Interview.**
    - The planner reads the repo (read-only) and returns one batch of numbered questions,
      at most 8, each with a recommended answer and what changes with it. It always asks
@@ -718,8 +718,8 @@ How links are built:
 
 ## 7. Loop state machine
 
-The state lives in `.bridge/state.json`, written atomically (temp file plus rename)
-before each action, so a crash or restart resumes exactly where it stopped.
+The state lives in the external control directory's `state.json` (section 10), written
+atomically (temp file plus rename) before each action so a crash or restart is resumable.
 
 ```
 Planning
@@ -857,8 +857,8 @@ Pauses, and anything the owner should review, also go to `review.log`.
 
 ### 8.2 Safety
 
-- **One bridge per project.** An `fcntl.flock` on `.bridge/lock` records pid, start time
-  and argv. The OS releases it if the process dies (C2).
+- **One bridge per project.** An `fcntl.flock` on the external control directory's `lock`
+  records pid, start time and argv. The OS releases it if the process dies (C2).
 - **STOP.**
   - `agent-bridge stop` writes `.bridge/STOP`, which is checked at every step boundary
     and every 5 s during sleeps and waits.
@@ -1082,14 +1082,12 @@ Code sessions, `claude-opus-5-5` appears as the served `message.model` from 2026
 2026-10-01; `claude-opus-5` was last served on 2026-09-18. The served-model check (4.3)
 flags any turn served by a different id, and the smoke tests confirm the id live.
 
-## 10. State directory: `.bridge/`
+## 10. Repository artifacts and protected state
 
-Compatible with the old layout, so migration keeps the logs.
+Repository artifacts stay in `.bridge/`, so migration keeps the logs.
 
 | File | Content |
 |---|---|
-| `state.json` | the machine state (section 7), the approved contract hashes; `schema: 1` |
-| `lock` | flock plus pid, start time, argv |
 | `events.jsonl` | structured events with origin and recipient; the source for `status` and `logs -f` |
 | `loop.log` | human transcript: every message as delivered, labels included; appended |
 | `review.log` | owner-facing warnings, in the old `=== … ===` format, appended |
@@ -1108,12 +1106,15 @@ Compatible with the old layout, so migration keeps the logs.
 `init` and `new` add `.bridge/` to `.gitignore`, and `.omo/` when a role uses opencode. Both
 are excluded from the repo snapshots behind the tripwire and the change counter (DEC-014).
 
-What only the owner may write lives outside the repo, in
-`~/.local/state/agent-bridge/repos/<repo name>-<hash>/` (`$XDG_STATE_HOME` if set), where a
-sandboxed builder cannot write (DEC-022):
+The per-repo control directory is outside the repo, under
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/repos/<repo-name>-<hash>/`.
+The hash is derived from the canonical repository path. Keep the control directory
+outside the builder's writable sandbox roots (see [migration](MIGRATION.md#protected-state-upgrade)).
 
 | File | Content |
 |---|---|
+| `state.json` | the machine state (section 7), the approved contract hashes; `schema: 1` |
+| `lock` | flock plus pid, start time, argv |
 | `inbox/` | owner messages, approvals and decisions docs not yet delivered; `failed/` keeps the ones that failed |
 | `plan-changes/PC-NNN.json` | what the planner proposed for each change waiting for the owner. Approval refuses a change whose `.bridge/plan/changes/` files differ from it; rejection uses this copy |
 
@@ -1350,4 +1351,3 @@ full-screen terminal UI. It uses only `curses` from the standard library.
   - Every action against the exact CLI argv it launches.
   - Rendering at sizes from 150×42 down to the 60×16 minimum.
   - A run of the real curses app in a pseudo-terminal.
-

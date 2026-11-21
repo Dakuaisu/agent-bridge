@@ -39,7 +39,7 @@ def test_kickoff_to_completion_with_labels(repo: Path, clock: FakeClock) -> None
     assert "Start phase 1." not in s2
     assert supervisor.system_prompts[0] and "SUPERVISOR of demo" in supervisor.system_prompts[0]
 
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(eng.sd.state)
     assert st.phase == "COMPLETE" and st.exchange == 2
     assert st.sessions["supervisor"]["closed"] is True
     assert "PROJECT COMPLETE at exchange 2" in review_log(repo)
@@ -63,7 +63,7 @@ def test_loop_limit_stops_after_n_exchanges(repo: Path, clock: FakeClock) -> Non
     eng = make_engine(repo, clock, builder=["r0", "r1", "r2"], supervisor=[ok("a"), ok("b")])
     eng.kickoff("go")
     assert eng.run(exchanges=1) == 0
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(eng.sd.state)
     assert st.phase == "SUPERVISOR_TURN" and st.exchange == 1
     assert len(eng.backends["builder"].sent) == 2 and len(eng.backends["supervisor"].sent) == 1
 
@@ -80,12 +80,12 @@ def test_stop_saves_the_unsent_message_and_resumes(repo: Path, clock: FakeClock)
     assert eng.run() == 0
     unsent = (sd_root / "unsent_reply.md").read_text()
     assert "[supervisor]\nRun the tests." in unsent
-    st = State.load(sd_root / "state.json")
+    st = State.load(eng.sd.state)
     assert st.phase == "PAUSED" and st.pause["reason"] == "stop" and st.pause["resume"] == "BUILDER_TURN"
     assert len(eng.backends["builder"].sent) == 1
     assert eng.run() == 0
     assert "[supervisor]\nRun the tests." in eng.backends["builder"].sent[1]
-    assert State.load(sd_root / "state.json").phase == "COMPLETE"
+    assert State.load(eng.sd.state).phase == "COMPLETE"
     assert not (sd_root / "STOP").exists()
 
 
@@ -103,7 +103,7 @@ def test_tripwire_names_the_paths_and_write_tools(repo: Path, clock: FakeClock) 
     eng.kickoff("go")
     eng.run()
     log = review_log(repo)
-    assert "SUPERVISOR TURN CHANGED THE REPO" in log and "docs/notes.md" in log
+    assert "REPO CHANGED DURING SUPERVISOR TURN" in log and "docs/notes.md" in log
     assert "SUPERVISOR USED WRITE TOOLS" in log and "Write: docs/notes.md" in log
     assert "read-only by instruction only" in eng.backends["supervisor"].sent[0]
 
@@ -188,7 +188,7 @@ def test_confirm_each_edit_is_labelled_and_discard_keeps_the_review(repo: Path, 
     eng.kickoff("go")
     assert eng.run() == 0
     assert "[supervisor] (edited by the owner)\nRun the tests, then stop." in eng.backends["builder"].sent[1]
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(eng.sd.state)
     assert st.phase == "SUPERVISOR_TURN" and st.exchange == 2
 
 
@@ -206,7 +206,7 @@ def test_unsupported_stops_without_retrying(repo: Path, clock: FakeClock) -> Non
     eng.kickoff("go")
     assert eng.run() == 2
     assert len(eng.backends["builder"].sent) == 1
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(eng.sd.state)
     assert st.phase == "BUILDER_TURN" and st.pending is not None
     assert "UNSUPPORTED" in review_log(repo)
 

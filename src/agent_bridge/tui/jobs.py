@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge.registry import state_home
+from agent_bridge.safe_write import ensure_directory, open_append, unlink
+from agent_bridge.statedir import atomic_write_text
 
 KEEP = 200
 HEADER = "$ agent-bridge "
@@ -19,7 +21,8 @@ HEADER = "$ agent-bridge "
 
 def ui_dir() -> Path:
     d = state_home() / "ui"
-    d.mkdir(parents=True, exist_ok=True)
+    state_home().mkdir(parents=True, exist_ok=True)
+    ensure_directory(state_home(), d)
     return d
 
 
@@ -30,7 +33,7 @@ def _stamp() -> str:
 def payload(label: str, text: str) -> str:
     """Long text reaches the CLI as @file: no quoting, no argv limits, and it stays for the record."""
     path = ui_dir() / f"{_stamp()}-{label}.md"
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, text, root=state_home())
     return f"@{path}"
 
 
@@ -63,8 +66,8 @@ class Runner:
 
     def start(self, label: str, argv: list[str], *, cwd: Path, then: Callable[[Job], None] | None = None) -> Job:
         log = ui_dir() / f"{_stamp()}-{label}.log"
-        with log.open("wb") as out:
-            out.write(f"{HEADER}{' '.join(argv)}\n".encode())
+        with open_append(state_home(), log) as out:
+            out.write(f"{HEADER}{' '.join(argv)}\n")
             out.flush()
             proc = self._popen(
                 [sys.executable, "-m", "agent_bridge", *argv],
@@ -100,6 +103,6 @@ class Runner:
             return
         for old in files[:-KEEP]:
             try:
-                old.unlink()
+                unlink(state_home(), old)
             except OSError:
                 pass

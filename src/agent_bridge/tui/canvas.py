@@ -35,7 +35,7 @@ class Canvas:
         row = self.chars[y]
         if row[x] == "" and x > 0:
             row[x - 1] = " "
-        elif x + 1 < self.w and row[x + 1] == "" and char_width(row[x] or " ") == 2:
+        elif x + 1 < self.w and row[x + 1] == "" and width(row[x]) == 2:
             row[x + 1] = " "
 
     def put(self, y: int, x: int, text: str, style: Style = PLAIN, max_x: int | None = None) -> int:
@@ -44,20 +44,26 @@ class Canvas:
         if not 0 <= y < self.h:
             return x + width(text)
         row, styles = self.chars[y], self.styles[y]
+        last: int | None = None
         for ch in text:
             cw = char_width(ch)
             if cw == 0:
+                if last is not None and ch.isprintable():
+                    row[last] += ch
                 continue
             if x + cw > end:
                 break
             if x >= 0:
                 self._unwide(y, x)
                 row[x] = ch
+                last = x
                 styles[x] = _merge(style, styles[x].bg)
                 if cw == 2:
                     self._unwide(y, x + 1)
                     row[x + 1] = ""
                     styles[x + 1] = _merge(style, styles[x + 1].bg)
+            else:
+                last = None
             x += cw
         return x
 
@@ -148,7 +154,7 @@ class Canvas:
         for y, line in enumerate(self.text()):
             x = line.find(needle)
             if x >= 0:
-                return y, x
+                return y, width(line[:x])
         return None
 
     def to_html(self, title: str = "agent-bridge") -> str:

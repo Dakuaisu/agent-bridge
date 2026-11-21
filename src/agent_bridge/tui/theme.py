@@ -82,6 +82,7 @@ STATE_CHIP = {
     "waiting": (16, 39),
     "sleeping": (16, 75),
     "paused": (16, 203),
+    "state error": (16, 203),
     "complete": (16, 84),
     "review": (16, 213),
     "answers": (16, 214),

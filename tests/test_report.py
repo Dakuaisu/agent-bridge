@@ -4,10 +4,13 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from agent_bridge.clock import IST
 from agent_bridge.config import load_config
 from agent_bridge.engine import State
 from agent_bridge.report import github_base, parse_results, write_report
+from agent_bridge.runtime import rotate_logs
 from agent_bridge.statedir import StateDir
 
 from conftest import git
@@ -67,6 +70,12 @@ def setup(repo: Path) -> tuple:
     return cfg, sd, state
 
 
+def test_report_output_must_remain_in_repo(repo: Path, tmp_path: Path) -> None:
+    cfg, sd, state = setup(repo)
+    with pytest.raises(OSError):
+        write_report(cfg, sd, state, now=datetime(2026, 10, 6, 18, 5, tzinfo=IST), out=tmp_path / "report.md")
+
+
 def test_report_sections_links_and_commits(repo: Path) -> None:
     cfg, sd, state = setup(repo)
     head = git(repo, "rev-parse", "HEAD").strip()
@@ -112,3 +121,94 @@ def test_helpers() -> None:
     assert github_base("https://gitlab.com/a/b") is None and github_base(None) is None
     rows, missing = parse_results(Path("/nonexistent/RESULTS.md"))
     assert rows == [] and "does not exist" in missing
+
+
+def test_results_keep_columns_in_tables_with_optional_and_escaped_pipes(tmp_path: Path) -> None:
+    path = tmp_path / "RESULTS.md"
+    path.write_text(
+        "id | what | value | kind\n--- | :--- | ---: | ---\n"
+        r"RES-1 | `a\|b` | 2 | real" "\n"
+        r"| RES-2 | path\\| 3 | dev |" "\n\n"
+        "Not a results table | just prose\n"
+    )
+    assert parse_results(path) == ([
+        {"id": "RES-1", "what": "`a|b`", "value": "2", "kind": "real"},
+        {"id": "RES-2", "what": "path\\", "value": "3", "kind": "dev"},
+    ], None)
+
+
+def test_report_classifies_warning_headers_not_words_in_titles(repo: Path) -> None:
+    cfg, sd, state = setup(repo)
+    sd.review_log.write_text(
+        "=== 2026-10-06 13:00:00 PROJECT COMPLETE at exchange 9 ===\n"
+        "=== 2026-10-06 13:00:01 CONTRACT RE-APPROVED (owner) ===\n"
+        "=== 2026-10-06 13:00:02 DANGER COMMAND (contains MODEL MISMATCH) at exchange 9 ===\n"
+        "=== 2026-10-06 13:00:03 RE-PLAN CAP REACHED for Phase 1: phase paused, OPEN-004 ===\n"
+    )
+    text = write_report(cfg, sd, state, now=datetime(2026, 10, 6, 18, 5, tzinfo=IST)).read_text()
+    warnings = text.split("## 6.")[1]
+    assert "Warnings in review.log since approval: 2" in text
+    assert "### Danger commands (1)" in warnings and "### Pauses (1)" in warnings
+    assert "### Served-model mismatches" not in warnings
+
+
+def test_report_keeps_all_warnings_since_approval(repo: Path) -> None:
+    cfg, sd, state = setup(repo)
+    sd.review_log.write_text("".join(
+        f"=== 2026-10-06 13:00:{i:02d} DANGER COMMAND (warning-{i:02d}) ===\n" for i in range(22)
+    ))
+    warnings = write_report(cfg, sd, state, now=datetime(2026, 10, 6, 18, 5, tzinfo=IST)).read_text().split("## 6.")[1]
+    assert "### Danger commands (22)" in warnings
+    assert [line.split("warning-")[1][:2] for line in warnings.splitlines() if "warning-" in line] == [f"{i:02d}" for i in range(22)]
+
+
+def test_report_combines_retained_review_log_rotations_at_approval_cutoff(repo: Path) -> None:
+    cfg, sd, state = setup(repo)
+    sd.review_log.write_text(
+        "=== 2026-10-06 11:59:59 DANGER COMMAND (pre-approval) ===\n"
+        "=== 2026-10-06 12:00:00 DANGER COMMAND (at-approval) ===\n"
+    )
+    assert rotate_logs(sd, limit=0) == ["review.log"]
+    sd.review_log.write_text("=== 2026-10-06 12:00:01 DANGER COMMAND (archived) ===\n")
+    assert rotate_logs(sd, limit=0) == ["review.log"]
+    sd.review_log.write_text("=== 2026-10-06 12:00:02 DANGER COMMAND (active) ===\n")
+    sd.review_log.with_suffix(".log.tmp").write_text("=== 2026-10-06 12:00:03 DANGER COMMAND (scratch) ===\n")
+
+    text = write_report(cfg, sd, state, now=datetime(2026, 10, 6, 18, 5, tzinfo=IST)).read_text()
+
+    assert "Warnings in review.log since approval: 3" in text
+    warnings = text.split("## 6.")[1]
+    assert "Approval cutoff (inclusive): `2026-10-06T12:00:00+05:30`" in warnings
+    assert "older entries may have been rotated out" in warnings
+    assert [line.split("DANGER COMMAND ")[1] for line in warnings.splitlines() if "DANGER COMMAND " in line] == [
+        "(at-approval)", "(archived)", "(active)",
+    ]
+    assert "[.bridge/review.log.2](../review.log.2)" in warnings
+    assert "[.bridge/review.log.1](../review.log.1)" in warnings
+
+
+def test_report_reads_rotated_review_log_without_active_log_or_approval(repo: Path) -> None:
+    cfg, sd, state = setup(repo)
+    state.contract = None
+    assert rotate_logs(sd, limit=0) == ["review.log"]
+
+    text = write_report(cfg, sd, state, now=datetime(2026, 10, 6, 18, 5, tzinfo=IST)).read_text()
+
+    warnings = text.split("## 6.")[1]
+    assert "No approval cutoff" in warnings
+    assert "MODEL MISMATCH: before approval" in warnings
+    assert "[.bridge/review.log.1](../review.log.1)" in warnings
+
+
+def test_reports_generated_at_same_time_keep_both_snapshots(repo: Path) -> None:
+    cfg, sd, state = setup(repo)
+    now = datetime(2026, 10, 6, 18, 5, tzinfo=IST)
+    first = write_report(cfg, sd, state, now=now)
+    state.exchange = 10
+
+    second = write_report(cfg, sd, state, now=now)
+
+    assert second != first
+    assert "- Exchanges: 9\n" in first.read_text()
+    assert "- Exchanges: 10\n" in second.read_text()
+    assert "- Exchanges: 10\n" in sd.report.read_text()

@@ -35,6 +35,8 @@ from agent_bridge.backends.base import (
 from agent_bridge import sandbox
 from agent_bridge.backends.proc import kill_group, run_streaming
 from agent_bridge.config import RoleConfig
+from agent_bridge.safe_write import ensure_directory, open_append
+from agent_bridge.statedir import state_home
 from agent_bridge.limits import classify, parse_reset
 
 READ_TOOLS = "Read,Grep,Glob"
@@ -61,9 +63,10 @@ def project_id(name: str, repo: Path) -> str:
 
 def neutral_dir(name: str, repo: Path, role: str) -> Path:
     """A per-role cwd outside the repo, so the builder's CLAUDE.md never loads into a read-only role."""
-    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-    path = base / "agent-bridge" / project_id(name, repo) / role
-    path.mkdir(parents=True, exist_ok=True)
+    base = state_home()
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / project_id(name, repo) / role
+    ensure_directory(base, path)
     return path
 
 
@@ -175,7 +178,7 @@ class ClaudeCodeBackend(Backend):
 
     def abort(self) -> None:
         proc = self._proc
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             kill_group(proc, grace=5.0)
 
     def _process_started(self, proc: subprocess.Popen[str]) -> None:
@@ -244,7 +247,7 @@ class ClaudeCodeBackend(Backend):
             cmd = sandbox.wrap(cmd, self.repo, self.sandbox_writable)
         # The billing check runs on the first event: a turn on the wrong account is ended before it does any work.
         parser = _StreamParser(on_event, on_init=self._check_billing)
-        raw = raw_path.open("a", encoding="utf-8") if raw_path else None
+        raw = open_append(self.repo, raw_path) if raw_path else None
         started = time.monotonic()
 
         def on_line(line: str) -> None:

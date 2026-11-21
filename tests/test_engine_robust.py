@@ -18,7 +18,7 @@ BRIDGE = ".bridge"
 
 
 def state(repo: Path) -> State:
-    return State.load(repo / BRIDGE / "state.json")
+    return State.load(StateDir(repo).state)
 
 
 def pid_alive_until(clock: FakeClock, seconds: float):

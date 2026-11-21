@@ -10,20 +10,24 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime
+from io import BufferedReader
 from pathlib import Path
 from typing import Any
 
 from agent_bridge import __version__, contract, owner, registry, runtime
 from agent_bridge.backends.claude_code import neutral_dir
 from agent_bridge.clock import RealClock, iso
-from agent_bridge.config import CONFIG_NAME, ENGINES, ROLES, ConfigError, load_config, render_config_template
+from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, Config, ConfigError, load_config, render_config_template
 from agent_bridge.engine import State
 from agent_bridge.journal import read_events
 from agent_bridge.live import format_seconds, render_event
-from agent_bridge.planner import PlanError
+from agent_bridge.planner import ContractEngine, PlanError
 from agent_bridge.protocol import display_token
-from agent_bridge.report import review_entries, write_report
+from agent_bridge.report import review_warnings, write_report
 from agent_bridge.statedir import LockHeld, StateDir, atomic_write_json, atomic_write_text, lock_holder, read_json
 
 EXIT_OK, EXIT_USAGE, EXIT_PAUSED = 0, 2, 3
@@ -64,11 +68,36 @@ def pick_port(start: int = 4100, end: int = 4200) -> int:
     raise runtime.UsageError(f"no free port between {start} and {end}; pass --port")
 
 
-def load_project(a: argparse.Namespace) -> tuple[Path, Any, StateDir]:
+def _project_state(repo: Path) -> StateDir:
+    try:
+        return StateDir(repo)
+    except OSError as e:
+        raise runtime.UsageError(f"cannot open project state: {e}") from e
+
+
+def load_project(a: argparse.Namespace) -> tuple[Path, Config, StateDir]:
     repo = runtime.find_repo(a.repo)
     cfg = load_config(runtime.config_path(repo, a.config))
-    registry.remember(cfg.project.repo, cfg.project.name)
-    return cfg.project.repo, cfg, StateDir(cfg.project.repo)
+    registry.remember(repo if a.config is None else cfg.project.repo, cfg.project.name)
+    return cfg.project.repo, cfg, _project_state(cfg.project.repo)
+
+
+def _locked_config(path: Path, sd: StateDir) -> Config:
+    """Reload after locking the repo identified by the initial config read."""
+    cfg = load_config(path)
+    if cfg.project.repo != sd.repo:
+        raise runtime.UsageError(f"{path}: project.repo changed while starting the command; retry")
+    return cfg
+
+
+def positive_loop_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if count <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return count
 
 
 def run_mode(a: argparse.Namespace, default_forever: bool = True) -> int | None:
@@ -78,6 +107,12 @@ def run_mode(a: argparse.Namespace, default_forever: bool = True) -> int | None:
     if getattr(a, "forever", False) or default_forever:
         return None
     return 1
+
+
+def background_run_argv(a: argparse.Namespace, repo: Path, cfg: Config) -> list[str]:
+    exchanges = run_mode(a)
+    mode = ["--forever"] if exchanges is None else ["--loop", str(exchanges)]
+    return ["run", *mode, "--repo", str(repo), "--config", str(cfg.path)]
 
 
 def read_answers() -> str:
@@ -109,7 +144,7 @@ def confirm_each(sd: StateDir):
             return None
         if choice == "e":
             draft = sd.root / "draft.md"
-            atomic_write_text(draft, reply)
+            atomic_write_text(draft, reply, root=sd.repo)
             subprocess.run([os.environ.get("EDITOR", "nano"), str(draft)])
             text = draft.read_text(encoding="utf-8")
             return text if text.strip() else None
@@ -136,7 +171,8 @@ def converse(engine, exchanges: int | None) -> int:
     return code
 
 
-def start(engine, a: argparse.Namespace, argv: list[str], body) -> int:
+def start(engine: ContractEngine, argv: list[str], body: Callable[[], int]) -> int:
+    engine.sd.clear_stop()
     fatal, warnings = runtime.preflight(engine)
     for w in warnings:
         engine.j.console(f"warning: {w}")
@@ -146,7 +182,7 @@ def start(engine, a: argparse.Namespace, argv: list[str], body) -> int:
         return EXIT_PAUSED if any("login" in p for p in fatal) else EXIT_USAGE
     for line in runtime.banner(engine):
         engine.j.console(line)
-    return runtime.run_locked(engine, argv, body)
+    return runtime.run_owned(engine, argv, body)
 
 
 # ------------------------------------------------------------------ commands
@@ -154,6 +190,13 @@ def start(engine, a: argparse.Namespace, argv: list[str], body) -> int:
 
 def cmd_init(a: argparse.Namespace) -> int:
     repo = runtime.find_repo(a.repo)
+    sd = _project_state(repo)
+    with runtime.acquire_project_lock(sd, ["init"]):
+        return _init_owned(a, sd)
+
+
+def _init_owned(a: argparse.Namespace, sd: StateDir) -> int:
+    repo = sd.repo
     path = runtime.config_path(repo, a.config)
     if path.exists():
         raise runtime.UsageError(f"{path} already exists; init never overwrites it")
@@ -171,7 +214,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         roles=roles,
         opencode_port=port,
     )
-    atomic_write_text(path, text)
+    atomic_write_text(path, text, root=repo)
     cfg = load_config(path)
     registry.remember(cfg.project.repo, cfg.project.name)
     print(f"wrote {path}")
@@ -195,15 +238,14 @@ def cmd_init(a: argparse.Namespace) -> int:
     if a.write_rules:
         before, after = runtime.rules_block_diff(cfg)
         sys.stdout.writelines(difflib.unified_diff(before.splitlines(True), after.splitlines(True), "a/CLAUDE.md", "b/CLAUDE.md"))
-        atomic_write_text(cfg.project.rules[0], after)
+        atomic_write_text(cfg.project.rules[0], after, root=repo)
         print(f"\nadded the agent-bridge block to {cfg.project.rules[0].relative_to(repo)}")
     if a.adopt_legacy:
-        sd = StateDir(repo)
         sd.ensure()
         state = State.load(sd.state)
         for note in runtime.import_legacy(sd, cfg, state):
             print(f"legacy: {note}")
-        state.save(sd.state)
+        state.save(sd.state, root=sd.control)
     print("\nnext: `agent-bridge check`, then `agent-bridge approve` to adopt the PRD and rules as the contract")
     return EXIT_OK
 
@@ -214,64 +256,82 @@ def cmd_new(a: argparse.Namespace) -> int:
     if runtime.Repo(repo).toplevel() != repo:
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         print(f"initialised a git repo at {repo}")
+    if a.background and not a.auto_approve:
+        raise runtime.UsageError("--background needs --auto-approve: otherwise the planner's interview needs you")
+    idea = read_text_arg(a.idea)
+    sd = _project_state(repo)
+    argv = ["new", idea[:60]]
+    with runtime.acquire_project_lock(sd, argv):
+        cfg = _init_new_project(a, sd)
+        engine = runtime.build_engine(cfg, sd)
+        if not a.background:
+            def body() -> int:
+                engine.plan_new(idea, auto_approve=a.auto_approve)
+                return converse(engine, None)
+
+            return start(engine, argv, body)
+        engine.plan_new(idea, auto_approve=True)
+    pid = runtime.spawn_background(repo, ["run", "--forever", "--repo", str(repo), "--config", str(cfg.path)], sd)
+    print(f"planning and building in the background (pid {pid}); watch with `agent-bridge logs -f`")
+    return EXIT_OK
+
+
+def _init_new_project(a: argparse.Namespace, sd: StateDir) -> Config:
+    repo = sd.repo
     path = runtime.config_path(repo, a.config)
     taken = [p for p in ("docs/PRD.md", "CLAUDE.md", "docs/DECISIONS.md", "docs/OPEN.md") if (repo / p).exists()] + ([path.name] if path.exists() else [])
     if taken:
         raise runtime.UsageError(f"{', '.join(taken)} already exist; adopt them with `init` and `approve`, or change them with `decide`")
-    if a.background and not a.auto_approve:
-        raise runtime.UsageError("--background needs --auto-approve: otherwise the planner's interview needs you")
     roles = roles_from(a)
     port = a.port or (pick_port() if any(e == "opencode" for e, _ in roles.values()) else None)
-    atomic_write_text(path, render_config_template(name=a.name or repo.name, created=f"{now():%Y-%m-%d %H:%M}", roles=roles, opencode_port=port))
+    atomic_write_text(path, render_config_template(name=a.name or repo.name, created=f"{now():%Y-%m-%d %H:%M}", roles=roles, opencode_port=port), root=repo)
     cfg = load_config(path)
     registry.remember(cfg.project.repo, cfg.project.name)
-    sd = StateDir(repo)
     contract.ensure_gitignore(repo, (".bridge/", ".omo/") if cfg.uses_opencode() else (".bridge/",))
-    idea = read_text_arg(a.idea)
-    engine = runtime.build_engine(cfg, sd)
-    if a.background:
-        engine.plan_new(idea, auto_approve=True)
-        pid = runtime.spawn_background(repo, ["run", "--forever", "--repo", str(repo)], sd)
-        print(f"planning and building in the background (pid {pid}); watch with `agent-bridge logs -f`")
-        return EXIT_OK
-
-    def body() -> int:
-        engine.plan_new(idea, auto_approve=a.auto_approve)
-        return converse(engine, None)
-
-    return start(engine, a, ["new", idea[:60]], body)
+    return cfg
 
 
 def cmd_approve(a: argparse.Namespace) -> int:
     repo, cfg, sd = load_project(a)
-    holder = lock_holder(sd.lock)
     ids = list(a.ids or []) + ([a.reject] if a.reject else [])
-    if a.done:
+    if a.done and ids:
+        raise runtime.UsageError("--done records phases; settle plan changes in a separate approve")
+    argv = ["approve", "--done", *a.done] if a.done else ["approve", *ids]
+    try:
+        lock = runtime.acquire_project_lock(sd, argv)
+    except LockHeld as held:
+        pid = held.info.get("pid", "?")
         if ids:
-            raise runtime.UsageError("--done records phases; settle plan changes in a separate approve")
-        if holder:
-            raise runtime.UsageError(f"a bridge is running (pid {holder.get('pid')}); stop it before recording phases")
-        engine = runtime.build_engine(cfg, sd, live=False)
-        for line in runtime.run_locked(engine, ["approve", "--done", *a.done], lambda: engine.record_done(a.done, reason=a.reason or "")) or []:
-            print(line)
-        return EXIT_OK
-    if ids:
-        if holder:
             sd.inbox_put("approve", {"ids": ids, "reject": bool(a.reject), "reason": a.reason or ""}, iso(now()))
-            print(f"queued for the running bridge (pid {holder.get('pid')}); applied at its next step boundary")
+            print(f"queued for the running bridge (pid {pid}); applied at its next step boundary")
             return EXIT_OK
-        engine = runtime.build_engine(cfg, sd, live=False)
-        for line in runtime.run_locked(engine, ["approve", *ids], lambda: engine.approve_changes(ids, reject=bool(a.reject), reason=a.reason or "")) or []:
-            print(line)
-        return EXIT_OK
-    if holder:
-        raise runtime.UsageError(f"a bridge is running (pid {holder.get('pid')}); stop it before approving the plan")
-    engine = runtime.build_engine(cfg, sd)
+        action = "recording phases" if a.done else "approving the plan"
+        raise runtime.UsageError(f"a bridge is running (pid {pid}); stop it before {action}") from None
+    with lock:
+        cfg = _locked_config(cfg.path, sd)
+        engine = runtime.build_engine(cfg, sd, live=not (a.done or ids))
+        if a.done:
+            for line in engine.record_done(a.done, reason=a.reason or ""):
+                print(line)
+            return EXIT_OK
+        if ids:
+            for line in engine.approve_changes(ids, reject=bool(a.reject), reason=a.reason or ""):
+                print(line)
+            return EXIT_OK
+        code = _approve_contract(a, engine)
+    if a.background and not a.no_run and code == EXIT_OK:
+        pid = runtime.spawn_background(repo, background_run_argv(a, repo, cfg), sd)
+        print(f"running in the background (pid {pid})")
+    return EXIT_OK if code is None else code
+
+
+def _approve_contract(a: argparse.Namespace, engine: ContractEngine) -> int | None:
+    """Approve under ownership; None means there was no approval to act on."""
     st = engine.st
     if st.contract is None and st.planning and st.planning.get("stage") != "approved" and st.phase != "PLAN_REVIEW":
         raise runtime.UsageError(
             f"the planner has not finished ({st.phase}); `agent-bridge run` continues the planning, or answer it with "
-            f"`agent-bridge say`. The last check failures are in {sd.plan / 'errors.md'}"
+            f"`agent-bridge say`. The last check failures are in {engine.sd.plan / 'errors.md'}"
         )
     if st.phase == "PLAN_REVIEW":
         def approve_and_run() -> int:
@@ -279,8 +339,8 @@ def cmd_approve(a: argparse.Namespace) -> int:
                 print(note)
             return EXIT_OK if a.no_run or a.background else converse(engine, run_mode(a))
 
-        code = start(engine, a, ["approve"], approve_and_run)
-    elif st.contract is None:
+        return start(engine, ["approve"], approve_and_run)
+    if st.contract is None:
         def adopt() -> int:
             for note in engine.approve_plan(adopt=True):
                 print(note)
@@ -289,27 +349,19 @@ def cmd_approve(a: argparse.Namespace) -> int:
                 return EXIT_OK
             return engine.run(exchanges=run_mode(a))
 
-        code = start(engine, a, ["approve", "--adopt"], adopt)
-    elif contract.drifted(cfg, st.contract.get("hashes", {})):
-        def reapprove() -> int:
-            for note in engine.reapprove_contract():
-                print(note)
-            return EXIT_OK
-
-        code = runtime.run_locked(engine, ["approve"], reapprove)
-    else:
-        waiting = engine.waiting_changes()
-        if waiting:
-            print("plan changes waiting for you (approve by id, or --reject ID --reason ...):")
-            for c in waiting:
-                print(f"  {c['id']} {c['title']} (affects {', '.join(display_token(t) for t in c['affects'])}; diff {c['diff']})")
-        else:
-            print("nothing to approve: the contract is approved and unchanged")
+        return start(engine, ["approve", "--adopt"], adopt)
+    if contract.drifted(engine.cfg, st.contract.get("hashes", {})):
+        for note in engine.reapprove_contract():
+            print(note)
         return EXIT_OK
-    if a.background and code == EXIT_OK:
-        pid = runtime.spawn_background(repo, ["run", "--forever", "--repo", str(repo)], sd)
-        print(f"running in the background (pid {pid})")
-    return code
+    waiting = engine.waiting_changes()
+    if waiting:
+        print("plan changes waiting for you (approve by id, or --reject ID --reason ...):")
+        for c in waiting:
+            print(f"  {c['id']} {c['title']} (affects {', '.join(display_token(t) for t in c['affects'])}; diff {c['diff']})")
+    else:
+        print("nothing to approve: the contract is approved and unchanged")
+    return None
 
 
 def cmd_decide(a: argparse.Namespace) -> int:
@@ -317,23 +369,27 @@ def cmd_decide(a: argparse.Namespace) -> int:
     doc = Path(a.doc).resolve()
     if not doc.exists():
         raise runtime.UsageError(f"{doc} does not exist")
-    holder = lock_holder(sd.lock)
-    if holder:
+    argv = ["decide", str(doc)]
+    try:
+        lock = runtime.acquire_project_lock(sd, argv)
+    except LockHeld as held:
         sd.inbox_put("decide", {"doc": str(doc), "auto_approve": a.auto_approve}, iso(now()))
-        print(f"queued for the running bridge (pid {holder.get('pid')}); the planner takes it at the next step boundary")
+        print(f"queued for the running bridge (pid {held.info.get('pid', '?')}); the planner takes it at the next step boundary")
         return EXIT_OK
-    engine = runtime.build_engine(cfg, sd)
-    if engine.st.contract is None:
-        raise runtime.UsageError("there is no approved contract yet; `agent-bridge approve` first")
-    engine.decide(doc, auto_approve=a.auto_approve)
-    if a.no_run:
-        print("decisions queued; `agent-bridge run --forever` applies them")
-        return EXIT_OK
-    if a.background:
-        pid = runtime.spawn_background(repo, ["run", "--forever", "--repo", str(repo)], sd)
-        print(f"applying the decisions and running in the background (pid {pid})")
-        return EXIT_OK
-    return start(engine, a, ["decide", str(doc)], lambda: converse(engine, run_mode(a)))
+    with lock:
+        cfg = _locked_config(cfg.path, sd)
+        engine = runtime.build_engine(cfg, sd)
+        if engine.st.contract is None:
+            raise runtime.UsageError("there is no approved contract yet; `agent-bridge approve` first")
+        engine.decide(doc, auto_approve=a.auto_approve)
+        if a.no_run:
+            print("decisions queued; `agent-bridge run --forever` applies them")
+            return EXIT_OK
+        if not a.background:
+            return start(engine, argv, lambda: converse(engine, run_mode(a)))
+    pid = runtime.spawn_background(repo, background_run_argv(a, repo, cfg), sd)
+    print(f"applying the decisions and running in the background (pid {pid})")
+    return EXIT_OK
 
 
 def cmd_run(a: argparse.Namespace) -> int:
@@ -343,21 +399,24 @@ def cmd_run(a: argparse.Namespace) -> int:
         pid = runtime.spawn_background(repo, argv + ["--repo", str(repo)], sd)
         print(f"running in the background (pid {pid}); watch with `agent-bridge logs -f`, stop with `agent-bridge stop`")
         return EXIT_OK
-    engine = runtime.build_engine(cfg, sd, echo=not runtime.in_background(), confirm=confirm_each(sd) if a.confirm_each else None)
+    argv = a._argv or ["run"]
+    with runtime.acquire_project_lock(sd, argv):
+        cfg = _locked_config(cfg.path, sd)
+        engine = runtime.build_engine(cfg, sd, echo=not runtime.in_background(), confirm=confirm_each(sd) if a.confirm_each else None)
 
-    def body() -> int:
-        if not engine.can_run():
-            return engine.run()
-        if a.new_supervisor:
-            engine.st.rotate["supervisor"] = "--new-supervisor"
-        if a.new_builder:
-            engine.st.rotate["builder"] = "--new-builder"
-        if a.kickoff:
-            engine.kickoff(read_text_arg(a.kickoff))
-        engine.save()
-        return converse(engine, None if a.forever else (a.loop or 1))
+        def body() -> int:
+            if not engine.can_run():
+                return engine.run()
+            if a.new_supervisor:
+                engine.st.rotate["supervisor"] = "--new-supervisor"
+            if a.new_builder:
+                engine.st.rotate["builder"] = "--new-builder"
+            if a.kickoff:
+                engine.kickoff(read_text_arg(a.kickoff))
+            engine.save()
+            return converse(engine, run_mode(a, default_forever=False))
 
-    return start(engine, a, a._argv or ["run"], body)
+        return start(engine, argv, body)
 
 
 def cmd_status(a: argparse.Namespace) -> int:
@@ -381,7 +440,7 @@ def status_info(cfg, sd: StateDir) -> dict[str, Any]:
         elif e["kind"] in ("turn_end", "turn_error") and open_turn and e.get("role") == open_turn.get("role"):
             open_turn = None
     last_launch = next((e["ts"] for e in reversed(events) if e["kind"] == "launch"), None)
-    warnings = review_entries(sd.review_log, last_launch)
+    warnings = review_warnings(sd.review_log, last_launch)
     backends = runtime._factory(cfg, sd)
     roles = {}
     for role in ROLES:
@@ -485,10 +544,17 @@ def cmd_stop(a: argparse.Namespace) -> int:
 
 
 def cmd_pin(a: argparse.Namespace) -> int:
-    repo, cfg, sd = load_project(a)
-    holder = lock_holder(sd.lock)
-    if holder:
-        raise runtime.UsageError(f"a bridge is running (pid {holder.get('pid')}); stop it before changing sessions")
+    _, cfg, sd = load_project(a)
+    try:
+        lock = runtime.acquire_project_lock(sd, ["pin"])
+    except LockHeld as held:
+        raise runtime.UsageError(f"a bridge is running (pid {held.info.get('pid', '?')}); stop it before changing sessions") from None
+    with lock:
+        return _pin_owned(a, _locked_config(cfg.path, sd), sd)
+
+
+def _pin_owned(a: argparse.Namespace, cfg: Config, sd: StateDir) -> int:
+    repo = sd.repo
     sd.ensure()
     st = State.load(sd.state)
     backends = runtime._factory(cfg, sd)
@@ -515,34 +581,36 @@ def cmd_pin(a: argparse.Namespace) -> int:
         st.sessions[role] = {"engine": backend.engine, "id": sid, "started": iso(now()), "closed": False, "adopted": True, "needs_role": role == "supervisor"}
         registry = read_json(sd.sessions, default=[]) or []
         registry.append({"role": role, "engine": backend.engine, "id": sid, "title": "(pinned)", "directory": directory, "created": iso(now()), "retired": None, "adopted": True})
-        atomic_write_json(sd.sessions, registry)
+        atomic_write_json(sd.sessions, registry, root=sd.repo)
         print(f"{role}: pinned {sid}" + (f" ({directory})" if directory else " (not verified: --force)"))
         if backend.engine == "opencode":
             print("  note: a session created in the opencode TUI lacks the question deny that `opencode run` adds; the bridge's question polling still catches questions")
         changed = True
     if changed:
-        st.save(sd.state)
+        st.save(sd.state, root=sd.control)
     else:
         print("nothing to do: pass --builder ID, --supervisor ID, --planner ID or --new-<role>")
     return EXIT_OK
 
 
 def cmd_say(a: argparse.Namespace) -> int:
-    repo, cfg, sd = load_project(a)
+    _, cfg, sd = load_project(a)
     text = read_text_arg(a.message)
-    holder = lock_holder(sd.lock)
-    st = State.load(sd.state)
-    engine = runtime.build_engine(cfg, sd, live=False) if not holder else None
-    if engine is not None and engine.awaiting_answers():
-        engine = runtime.build_engine(cfg, sd)
-        engine.plan_answer(text)
-        return start(engine, a, ["say", "(answers)"], lambda: converse(engine, None))
-    sd.ensure()
-    sd.inbox_put("say", {"text": text, "to": a.to}, iso(now()))
-    if holder:
-        print(f"queued for the running bridge (pid {holder.get('pid')}): delivered at the next step boundary; it ends a wait")
-    else:
-        print("queued: delivered when the bridge next runs (`agent-bridge run --forever`)")
+    argv = ["say", "(answers)"]
+    payload = {"text": text, "to": a.to}
+    try:
+        lock = runtime.acquire_project_lock(sd, argv)
+    except LockHeld as held:
+        sd.inbox_put("say", payload, iso(now()))
+        print(f"queued for the running bridge (pid {held.info.get('pid', '?')}): delivered at the next step boundary; it ends a wait")
+        return EXIT_OK
+    with lock:
+        engine = runtime.build_engine(_locked_config(cfg.path, sd), sd)
+        if engine.awaiting_answers():
+            engine.plan_answer(text)
+            return start(engine, argv, lambda: converse(engine, None))
+        sd.inbox_put("say", payload, iso(now()))
+    print("queued: delivered when the bridge next runs (`agent-bridge run --forever`)")
     return EXIT_OK
 
 
@@ -552,13 +620,13 @@ def cmd_review(a: argparse.Namespace) -> int:
     changes = [read_json(p) for p in sorted((sd.plan / "changes").glob("PC-*.json"))]
     found = owner.collect(cfg.project.decisions, [cfg.project.open_items], [c for c in changes if isinstance(c, dict)])
     text = owner.render_todo(cfg.project.name, repo, found, now())
-    atomic_write_text(sd.owner_todo, text)
+    atomic_write_text(sd.owner_todo, text, root=repo)
     print(text)
     if a.template:
-        target = (repo / a.template).resolve()
+        target = repo / a.template
         if target.exists():
             raise runtime.UsageError(f"{target} exists; review never overwrites it")
-        atomic_write_text(target, owner.review_template(repo, found, now()))
+        atomic_write_text(target, owner.review_template(repo, found, now()), root=repo)
         print(f"wrote {target}: write your decisions, then `agent-bridge decide {a.template}`")
     return EXIT_OK
 
@@ -566,7 +634,7 @@ def cmd_review(a: argparse.Namespace) -> int:
 def cmd_report(a: argparse.Namespace) -> int:
     repo, cfg, sd = load_project(a)
     sd.ensure()
-    path = write_report(cfg, sd, State.load(sd.state), now=now(), out=Path(a.out).resolve() if a.out else None)
+    path = write_report(cfg, sd, State.load(sd.state), now=now(), out=Path(os.path.abspath(a.out)) if a.out else None)
     print(f"wrote {path}")
     return EXIT_OK
 
@@ -577,53 +645,95 @@ def _role_text(engine: str, model: str, role: str) -> str:
     return f"{engine} {RoleConfig(role, engine, model, None, 1).engine_model()}"
 
 
+def _effort_text(variant: str | None) -> str:
+    if variant is None:
+        return "default"
+    return variant if variant.isprintable() else repr(variant)
+
+
+@dataclass(frozen=True, slots=True)
+class _EngineChanges:
+    models: dict[str, tuple[str, str]]
+    efforts: dict[str, str | None]
+    port: int | None
+
+
 def cmd_engines(a: argparse.Namespace) -> int:
-    """Show the engines, or change some roles' engine and model in bridge.toml and re-approve it."""
-    import tomllib
-
-    from agent_bridge.config import config_from_dict, rewrite_roles
-
-    repo, cfg, sd = load_project(a)
-    wanted = roles_from(a)
-    if not wanted:
+    _, cfg, sd = load_project(a)
+    efforts: dict[str, str | None] = {}
+    for role in ROLES:
+        value: str | None = getattr(a, f"{role}_effort", None)
+        if value is not None:
+            if not value.strip() or "\x00" in value:
+                raise runtime.UsageError(f"--{role}-effort: expected a non-empty effort name or 'default'")
+            efforts[role] = None if value == "default" else value
+    wanted = _EngineChanges(roles_from(a), efforts, a.port)
+    if not (wanted.models or wanted.efforts):
         for role in ROLES:
             r = cfg.role(role)
-            print(f"{role + ':':<12} {r.engine} {r.engine_model()}" + (f" (effort {r.variant})" if r.variant else ""))
+            print(f"{role + ':':<12} {r.engine} {r.engine_model()}" + (f" (effort {_effort_text(r.variant)})" if r.variant else ""))
         if cfg.opencode.port:
             print(f"{'opencode:':<12} port {cfg.opencode.port}")
         print("\nchange with, for example: agent-bridge engines --builder opencode:anthropic/claude-opus-5-5   (UI: e)")
         return EXIT_OK
-    holder = lock_holder(sd.lock)
-    if holder:
-        raise runtime.UsageError(f"a bridge is running (pid {holder.get('pid')}); stop it first: a run keeps the engines it started with")
-    changed = {role: em for role, em in wanted.items() if _role_text(*em, role) != _role_text(cfg.role(role).engine, cfg.role(role).model, role)}
-    if not changed:
-        print("nothing to change: those roles already use those engines and models")
+    try:
+        lock = runtime.acquire_project_lock(sd, ["engines"])
+    except LockHeld as held:
+        raise runtime.UsageError(f"a bridge is running (pid {held.info.get('pid', '?')}); stop it first: a run keeps the engines it started with") from None
+    with lock:
+        return _change_engines_owned(_locked_config(cfg.path, sd), sd, wanted)
+
+
+def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> int:
+    import tomllib
+
+    from agent_bridge.config import config_from_dict, rewrite_roles
+
+    changed = {role: em for role, em in wanted.models.items() if _role_text(*em, role) != _role_text(cfg.role(role).engine, cfg.role(role).model, role)}
+    efforts = {role: variant for role, variant in wanted.efforts.items() if role in changed or cfg.role(role).variant != variant}
+    if not (changed or efforts):
+        print("nothing to change: those roles already use the requested settings")
         return EXIT_OK
     after = {r: changed.get(r, (cfg.role(r).engine, cfg.role(r).model)) for r in ROLES}
     uses_opencode = any(engine == "opencode" for engine, _ in after.values())
-    port = a.port if a.port else (pick_port() if uses_opencode and not cfg.opencode.port else None)
-    text = rewrite_roles(cfg.path.read_text(encoding="utf-8"), changed, opencode_port=port)
-    new_cfg = config_from_dict(tomllib.loads(text), cfg.path)
+    chosen_port = wanted.port or (pick_port() if uses_opencode and not cfg.opencode.port else None)
+    text = rewrite_roles(cfg.path.read_text(encoding="utf-8"), changed, efforts=efforts, opencode_port=chosen_port)
+    try:
+        new_cfg = config_from_dict(tomllib.loads(text), cfg.path)
+    except tomllib.TOMLDecodeError as e:
+        raise runtime.UsageError(f"could not rewrite {cfg.path.name}: {e}; edit it by hand") from None
     for role, (engine, model) in changed.items():
         if _role_text(new_cfg.role(role).engine, new_cfg.role(role).model, role) != _role_text(engine, model, role):
             raise runtime.UsageError(f"could not rewrite [{role}] in {cfg.path.name}; edit it by hand")
+    for role, variant in efforts.items():
+        if new_cfg.role(role).variant != variant:
+            raise runtime.UsageError(f"could not rewrite [{role}] variant in {cfg.path.name}; edit it by hand")
     st = State.load(sd.state)
     drift_before = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
-    atomic_write_text(cfg.path, text)
+    atomic_write_text(cfg.path, text, root=sd.repo)
     for role, (engine, _) in changed.items():
         info = st.sessions.get(role) or {}
         if info.get("id") and info.get("engine") != engine and not info.get("closed"):
             st.sessions[role] = {**info, "closed": True}
-    st.save(sd.state)
-    summary = "; ".join(f"{role}: {_role_text(cfg.role(role).engine, cfg.role(role).model, role)} -> {_role_text(*em, role)}" for role, em in changed.items())
-    print(f"changed {summary}" + (f"; opencode port {port}" if port else ""))
+    st.save(sd.state, root=sd.control)
+    summaries: list[str] = []
+    for role in ROLES:
+        parts: list[str] = []
+        old, new = cfg.role(role), new_cfg.role(role)
+        if role in changed:
+            parts.append(f"{_role_text(old.engine, old.model, role)} -> {_role_text(new.engine, new.model, role)}")
+        if old.variant != new.variant:
+            parts.append(f"effort {_effort_text(old.variant)} -> {_effort_text(new.variant)}")
+        if parts:
+            summaries.append(f"{role}: {', '.join(parts)}")
+    summary = "; ".join(summaries)
+    print(f"changed {summary}" + (f"; opencode port {chosen_port}" if chosen_port else ""))
     if st.contract:
         if drift_before:
             print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve`")
         else:
-            engine = runtime.build_engine(load_config(cfg.path), sd, live=False, echo=False)
-            for line in runtime.run_locked(engine, ["engines"], lambda: engine.reapprove_contract(title="Engines changed by the owner", reason=f"Engines: {summary}.", via="agent-bridge engines")) or []:
+            engine = runtime.build_engine(new_cfg, sd, live=False, echo=False)
+            for line in engine.reapprove_contract(title="Engines changed by the owner", reason=f"Engines: {summary}.", via="agent-bridge engines"):
                 print(line)
     for role in changed:
         backend = runtime._factory(new_cfg, sd)[role]
@@ -647,46 +757,96 @@ def cmd_logs(a: argparse.Namespace) -> int:
     _, _, sd = load_project(a)
     target = {"transcript": sd.loop_log, "review": sd.review_log, "console": sd.console_log, "serve": sd.serve_log, "events": sd.events}
     chosen = next((k for k in target if getattr(a, k)), None)
-    if chosen is None:
-        records = read_events(sd.events, tail_bytes=max(2_000_000, a.n * 20_000))
-        for e in records[-a.n :]:
-            line = render_event(e)
-            if line:
-                print(line)
+    path = target[chosen] if chosen is not None else sd.events
+    rendered = chosen is None
+    with ExitStack() as files:
+        stream = _open_log(path, files)
+        pending = b""
+        if stream is not None:
+            pending = _show_log_snapshot(stream, a, rendered=rendered)
         if a.follow:
-            _follow(sd.events, rendered=True)
-        return EXIT_OK
-    path = target[chosen]
-    if path.exists():
-        print("\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-a.n :]))
-    if a.follow:
-        _follow(path, rendered=False)
+            _follow(path, stream, pending, rendered=rendered)
     return EXIT_OK
 
 
-def _follow(path: Path, *, rendered: bool) -> None:
-    offset = path.stat().st_size if path.exists() else 0
+def _open_log(path: Path, files: ExitStack) -> BufferedReader | None:
     try:
-        while True:
-            time.sleep(1)
-            if not path.exists() or path.stat().st_size <= offset:
-                continue
-            with path.open(encoding="utf-8", errors="replace") as f:
-                f.seek(offset)
-                chunk = f.read()
-                offset = f.tell()
-            for line in chunk.splitlines():
-                if rendered:
+        return files.enter_context(path.open("rb"))
+    except FileNotFoundError:
+        return None
+
+
+def _log_event(line: str) -> dict[str, Any] | None:
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _show_log_snapshot(stream: BufferedReader, a: argparse.Namespace, *, rendered: bool) -> bytes:
+    """Display a snapshot and leave the stream at the exact byte where following should start."""
+    size = os.fstat(stream.fileno()).st_size
+    if a.n == 0:
+        stream.seek(size)
+        return b""
+    if rendered:
+        start = max(0, size - max(2_000_000, a.n * 20_000))
+        if start:
+            stream.seek(start - 1)
+            stream.readline(size - start + 1)
+    data = stream.read(max(0, size - stream.tell()))
+    pending = b""
+    if a.follow:
+        complete, newline, pending = data.rpartition(b"\n")
+        data = complete + newline
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if rendered:
+        records = [record for line in lines if (record := _log_event(line)) is not None]
+        for record in records[-a.n :]:
+            if text := render_event(record):
+                print(text, flush=a.follow)
+    elif lines:
+        print("\n".join(lines[-a.n :]), flush=a.follow)
+    return pending
+
+
+def _follow_read(stream: BufferedReader, pending: bytes, *, rendered: bool) -> bytes:
+    if os.fstat(stream.fileno()).st_size < stream.tell():
+        stream.seek(0)
+        pending = b""
+    lines = (pending + stream.read()).split(b"\n")
+    for line in lines[:-1]:
+        text = line.decode("utf-8", errors="replace").removesuffix("\r")
+        if not rendered:
+            print(text, flush=True)
+        elif (record := _log_event(text)) is not None and (output := render_event(record)):
+            print(output, flush=True)
+    return lines[-1]
+
+
+def _follow(path: Path, stream: BufferedReader | None, pending: bytes, *, rendered: bool) -> None:
+    with ExitStack() as replacements:
+        try:
+            while True:
+                time.sleep(1)
+                if stream is not None:
                     try:
-                        out = render_event(json.loads(line))
-                    except json.JSONDecodeError:
-                        out = None
-                    if out:
-                        print(out, flush=True)
-                else:
-                    print(line, flush=True)
-    except KeyboardInterrupt:
-        return
+                        current = path.stat()
+                    except FileNotFoundError:
+                        current = None
+                    if current is None or os.path.samestat(current, os.fstat(stream.fileno())):
+                        pending = _follow_read(stream, pending, rendered=rendered)
+                        continue
+                    _follow_read(stream, pending, rendered=rendered)
+                    stream.close()
+                    replacements.close()
+                    pending = b""
+                stream = _open_log(path, replacements)
+                if stream is not None:
+                    pending = _follow_read(stream, pending, rendered=rendered)
+        except KeyboardInterrupt:
+            return
 
 
 def push_protection(cfg, engine) -> str:
@@ -779,9 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
     def mode(p: argparse.ArgumentParser) -> None:
         g = p.add_mutually_exclusive_group()
         g.add_argument("--forever", action="store_true", help="run until PROJECT COMPLETE (default)")
-        g.add_argument("--loop", type=int, metavar="N", help="run N exchanges")
-        g.add_argument("--background", action="store_true", help="run detached; watch with `logs -f`")
+        g.add_argument("--loop", type=positive_loop_count, metavar="N", help="run N exchanges")
         g.add_argument("--no-run", action="store_true", help="only record; do not start the loop")
+        p.add_argument("--background", action="store_true", help="run detached; watch with `logs -f`")
 
     p = command("init", cmd_init, "write bridge.toml for an existing repo")
     roles(p)
@@ -811,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("run", cmd_run, "run the loop on the approved contract")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--forever", action="store_true", help="run until PROJECT COMPLETE or a pause")
-    g.add_argument("--loop", type=int, metavar="N", help="run N exchanges (default: 1)")
+    g.add_argument("--loop", type=positive_loop_count, metavar="N", help="run N exchanges (default: 1)")
     p.add_argument("--kickoff", metavar="MSG|@file", help="an owner message for the builder (the supervisor sees it too)")
     p.add_argument("--new-supervisor", action="store_true", help="start a fresh supervisor session")
     p.add_argument("--new-builder", action="store_true", help="start a fresh builder session")
@@ -848,8 +1008,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     command("check", cmd_check, "check the setup without any model call")
 
-    p = command("engines", cmd_engines, "show the engines and models, or change them (ENGINE:MODEL per role)")
+    p = command("engines", cmd_engines, "show or change each role's engine, model and effort")
     roles(p)
+    for role in ROLES:
+        p.add_argument(
+            f"--{role}-effort", metavar="VALUE",
+            help=f"effort for the {role}: Claude Code ({', '.join(CLAUDE_EFFORTS)}) or an opencode variant; 'default' clears",
+        )
 
     p = command("ui", cmd_ui, "the terminal UI; `agent-bridge` with no arguments opens it too")
     p.add_argument("--all", action="store_true", help="start on the list of all projects (ctrl-a)")
@@ -859,6 +1024,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "no_run", False) and getattr(args, "background", False):
+        parser.error("--no-run cannot be combined with --background")
     args._argv = list(argv) if argv is not None else None
     if not getattr(args, "command", None):
         if sys.stdin.isatty() and sys.stdout.isatty():

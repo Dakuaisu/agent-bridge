@@ -146,6 +146,7 @@ def test_turn_command_events_and_session(make, api: FakeAPI, tmp_path: Path) -> 
     assert reply.text == "I ran the tests." and reply.steps == ["I ran the tests."]
     assert reply.tool_calls[0].name == "bash" and reply.tool_calls[0].summary == "pytest -q"
     assert reply.context_tokens == 1030
+    assert reply.usage == {"input_tokens": 11, "output_tokens": 5, "cache_read_input_tokens": 1002, "cache_creation_input_tokens": 23}
     send(backend)
     args2 = calls(record)[1]["args"]
     assert args2[args2.index("--session") + 1] == SES and "--title" not in args2

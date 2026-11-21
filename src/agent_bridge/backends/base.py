@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from agent_bridge.config import RoleConfig
+from agent_bridge.protocol import SENTINEL, normalize
+from agent_bridge.waits import is_wait_line
 
 READ_ONLY_ENFORCED = "enforced: --tools Read,Grep,Glob"
 READ_ONLY_BY_INSTRUCTION = "read-only by instruction only"
@@ -119,18 +121,52 @@ class Reply:
 
 
 def select_text(reply: Reply, markers: tuple[str, ...]) -> str:
-    """The last step that carries a form marker (DESIGN 5.5); a VERDICT from an earlier step is kept."""
+    """Select the last form step (DESIGN 5.5), preserving split supervisor headers."""
     if not reply.steps:
         return reply.text
+    if "REPLY:" in markers:
+        return _select_supervisor_text(reply)
     chosen = next((i for i in range(len(reply.steps) - 1, -1, -1) if any(m in reply.steps[i] for m in markers)), None)
-    if chosen is None:
-        return reply.text
-    text = reply.steps[chosen]
-    if "REPLY:" in markers and "VERDICT:" not in text:
-        earlier = [ln for step in reply.steps[:chosen] for ln in step.splitlines() if ln.strip().lstrip("*#- ").startswith("VERDICT:")]
-        if earlier:
-            text = earlier[-1].strip() + "\n" + text
-    return text
+    return reply.text if chosen is None else reply.steps[chosen]
+
+
+def _supervisor_header_field(line: str) -> str:
+    for label in ("VERDICT:", "SCOPE:", "PHASE COMPLETE:", "ESCALATE:"):
+        if line.startswith(label):
+            return label
+    if line.startswith(("REPLAN:", "REPLAN(", "REPLAN ")):
+        return "REPLAN"
+    if line == "NO WAIT" or is_wait_line(line):
+        return "WAIT"
+    return "ROTATE BUILDER" if line == "ROTATE BUILDER" else ""
+
+
+def _select_supervisor_text(reply: Reply) -> str:
+    headings: dict[str, list[str]] = {}
+    current = ""
+    selected: str | None = None
+    for step in reply.steps:
+        lines = step.splitlines()
+        normalized = [normalize(line) for line in lines]
+        body_at = next((i for i, line in enumerate(normalized) if line.startswith("REPLY:")), None)
+        if body_at is not None or (selected is None and SENTINEL in normalized):
+            present = {_supervisor_header_field(line) for line in normalized[:body_at]}
+            carried = ["\n".join(block) for field, block in headings.items() if field not in present]
+            selected = "\n\n".join([*carried, step])
+            headings.clear()
+        if selected is not None:
+            # Without a new REPLY marker, later steps may still be part of this form's body.
+            continue
+        for raw, line in zip(lines, normalized):
+            field = _supervisor_header_field(line)
+            if field:
+                headings[field] = [raw]
+                current = field if line == "SCOPE:" or field == "REPLAN" else ""
+            elif current and line:
+                headings[current].append(raw)
+            else:
+                current = ""
+    return reply.text if selected is None else selected
 
 
 class CancelToken(Protocol):

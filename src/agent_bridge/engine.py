@@ -1,6 +1,6 @@
 """The loop: a persisted state machine (docs/DESIGN.md section 7).
 
-Every transition is saved to .bridge/state.json before the action it leads to, so a crash or a
+Every transition is saved to the external StateDir.state before the action it leads to, so a crash or a
 restart resumes where it stopped. Every message an agent receives is composed of labelled blocks
 and recorded in loop.log exactly as delivered.
 """
@@ -41,6 +41,7 @@ from agent_bridge.config import Config, format_duration
 from agent_bridge.journal import Journal
 from agent_bridge.protocol import Block, SupervisorOutput, parse_builder, parse_supervisor, render
 from agent_bridge.repo import Repo, Snapshot, attribution_problems
+from agent_bridge.safe_write import unlink
 from agent_bridge.statedir import StateDir, atomic_write_json, atomic_write_text, read_json
 from agent_bridge.waits import ActiveWait, begin_wait, check_wait, parse_wait_line, pid_start_time
 
@@ -235,6 +236,7 @@ class State:
     counters: dict[str, Any] = field(default_factory=dict)
     feed: list[dict[str, str]] = field(default_factory=list)
     owner_queue: list[dict[str, Any]] = field(default_factory=list)
+    owner_inbox_receipt: str | None = None
     supervisor_head: str | None = None
     contract: dict[str, Any] | None = None
     blocked: dict[str, Any] = field(default_factory=lambda: {"changes": {}, "phases": {}})
@@ -257,8 +259,8 @@ class State:
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in known})
 
-    def save(self, path: Path) -> None:
-        atomic_write_json(path, asdict(self))
+    def save(self, path: Path, *, root: Path | None = None) -> None:
+        atomic_write_json(path, asdict(self), root=root)
 
 
 def new_pending(**kw: Any) -> dict[str, Any]:
@@ -307,14 +309,14 @@ class Engine:
         self.enforcement = {role: b.capabilities().read_only for role, b in backends.items()}
         self._replies_this_run = 0
         self._exchange_limit: int | None = None
-        self._run_started = self.clock.now()
+        self._run_started = self.clock.monotonic()
         self._last_supervisor_context: int | None = None
         self._restore_sessions()
 
     # ------------------------------------------------------------------ state
 
     def save(self) -> None:
-        self.st.save(self.sd.state)
+        self.st.save(self.sd.state, root=self.sd.control)
 
     def now(self) -> datetime:
         return self.clock.now()
@@ -350,7 +352,7 @@ class Engine:
                 "retired": None,
             }
         )
-        atomic_write_json(self.sd.sessions, registry)
+        atomic_write_json(self.sd.sessions, registry, root=self.sd.repo)
         self.save()
         self.j.event("session", role=role, engine=backend.engine, id=session_id)
 
@@ -363,7 +365,7 @@ class Engine:
                 if entry.get("id") == old and entry.get("retired") is None:
                     entry["retired"] = iso(self.now())
                     entry["retired_reason"] = reason
-            atomic_write_json(self.sd.sessions, registry)
+            atomic_write_json(self.sd.sessions, registry, root=self.sd.repo)
         self.st.sessions[role] = {**info, "closed": True}
         self.backends[role].start_session(self._title(role))
         self.j.event("session_retired", role=role, id=old, reason=reason)
@@ -402,7 +404,7 @@ class Engine:
             {"text": text, "to_builder": to_builder, "to_supervisor": to_supervisor, "delivered": False, "shown": False, "at": iso(self.now())}
         )
 
-    def owner_message(self, text: str, to: str = "both") -> bool:
+    def owner_message(self, text: str, to: str = "both", *, receipt: str | None = None) -> bool:
         """An owner `say`. Returns True if it is bound for the builder (so it ends a wait)."""
         to_builder = to in ("both", "builder")
         to_supervisor = to in ("both", "supervisor")
@@ -413,6 +415,8 @@ class Engine:
             self._new_work()
             self.st.pending = self.st.pending or new_pending()
             self.st.phase = "BUILDER_TURN"
+        if receipt is not None:
+            self.st.owner_inbox_receipt = receipt
         self.save()
         self.j.event("owner_message", to=to, text=text)
         return to_builder
@@ -421,11 +425,15 @@ class Engine:
         """Deliver queued owner input into the state. True if something is bound for the builder."""
         for_builder = False
         for item in self.sd.inbox_peek():
+            if item.kind == "say":
+                # Names can repeat after ack. The inode distinguishes distinct files with the same name.
+                receipt = f"{item.path.name}:{item.path.stat().st_ino}"
+                if receipt != self.st.owner_inbox_receipt:
+                    for_builder |= self.owner_message(str(item.data.get("text", "")), str(item.data.get("to", "both")), receipt=receipt)
+                self.sd.inbox_ack(item)
+                continue
             try:
-                if item.kind == "say":
-                    for_builder |= self.owner_message(str(item.data.get("text", "")), str(item.data.get("to", "both")))
-                else:
-                    for_builder |= self.handle_inbox_item(item.kind, item.data)
+                for_builder |= self.handle_inbox_item(item.kind, item.data)
             except Exception as e:  # noqa: BLE001 - one bad item must not stop every later run
                 where = self.sd.inbox_set_aside(item, f"{type(e).__name__}: {e}")
                 self.j.review(f"OWNER INPUT SET ASIDE ({item.kind})", f"{type(e).__name__}: {e}\nmoved to {where}; nothing else was changed")
@@ -444,7 +452,7 @@ class Engine:
     def run(self, *, exchanges: int | None = None) -> int:
         self._exchange_limit = exchanges
         self._replies_this_run = 0
-        self._run_started = self.now()
+        self._run_started = self.clock.monotonic()
         self._run_cost = 0.0
         if self.st.phase == "PAUSED":
             self._resume_from_pause()
@@ -506,17 +514,17 @@ class Engine:
         self.st.phase = pause.get("resume") or "IDLE"
         self.st.pause = None
         self.sd.clear_stop()
-        self.sd.paused.unlink(missing_ok=True)
+        unlink(self.sd.repo, self.sd.paused)
         self.save()
         self.j.event("resumed", reason=pause.get("reason"), phase=self.st.phase)
 
     def _track_agent(self, proc: Any) -> None:
         """Remember the running agent process: a bridge killed with SIGKILL cannot end it, its next start can."""
         if proc is None:
-            self.sd.agent_pid.unlink(missing_ok=True)
+            unlink(self.sd.repo, self.sd.agent_pid)
             return
         try:
-            atomic_write_json(self.sd.agent_pid, {"pid": proc.pid, "start": self.pid_start(proc.pid), "at": iso(self.now())})
+            atomic_write_json(self.sd.agent_pid, {"pid": proc.pid, "start": self.pid_start(proc.pid), "at": iso(self.now())}, root=self.sd.repo)
         except OSError:
             pass
 
@@ -543,7 +551,7 @@ class Engine:
                 f"pid {pid} from a previous run was still working on its turn (that bridge was killed); it was ended before the turn is resent",
             )
             self.j.console(f"ended a leftover agent process (pid {pid}) from a previous run")
-        path.unlink(missing_ok=True)
+        unlink(self.sd.repo, path)
 
     def _verify_sessions(self) -> None:
         """A stored session must belong to this repo (or the role's own folder); otherwise start a fresh one."""
@@ -577,11 +585,17 @@ class Engine:
             self.save()
             self.j.event("recovered", role="supervisor", reason="the bridge stopped during a supervisor turn")
 
+    def _wall_time_left(self) -> float:
+        limit = self.cfg.budget.max_wall_time
+        if limit is None:
+            return float("inf")
+        return limit - (self.clock.monotonic() - self._run_started)
+
     def _budget_cap(self) -> str | None:
         b = self.cfg.budget
         if b.max_exchanges is not None and self._replies_this_run >= b.max_exchanges and self.st.phase == "SUPERVISOR_TURN":
             return f"max_exchanges reached: {self._replies_this_run} exchanges in this run"
-        if b.max_wall_time is not None and (self.now() - self._run_started).total_seconds() >= b.max_wall_time:
+        if b.max_wall_time is not None and self._wall_time_left() <= 0:
             return f"max_wall_time reached: {format_duration(b.max_wall_time)} since this run started"
         if b.max_cost_usd is not None and self._run_cost >= b.max_cost_usd:
             return f"max_cost_usd reached: ${self._run_cost:.2f} of usage in this run, at API prices (cap ${b.max_cost_usd:.2f})"
@@ -662,9 +676,9 @@ class Engine:
 
     def _after_builder(self, reply: Reply, before: Snapshot, after: Snapshot, started: datetime) -> int | None:
         cfg, st = self.cfg, self.st
-        atomic_write_text(self.sd.builder_last, reply.text)
+        atomic_write_text(self.sd.builder_last, reply.text, root=self.sd.repo)
         report_path = self.sd.turns / f"{st.exchange:04d}-builder-report.md"
-        atomic_write_text(report_path, reply.text)
+        atomic_write_text(report_path, reply.text, root=self.sd.repo)
         self.j.transcript(f"EXCHANGE {st.exchange} | builder report", reply.text)
         self._check_models("builder", reply)
         self._audit_builder(reply, before, after)
@@ -1065,8 +1079,8 @@ class Engine:
         if before.fingerprint() != after.fingerprint():
             paths = self.repo.changed_paths(before, after)
             self.j.review(
-                f"{role.upper()} TURN CHANGED THE REPO (session {reply.session_id}, exchange {self.st.exchange})",
-                "\n".join(paths) + "\n(a background job or the owner may also have written; the tool calls below show what the agent did)",
+                f"REPO CHANGED DURING {role.upper()} TURN (session {reply.session_id}, exchange {self.st.exchange})",
+                "\n".join(paths) + "\n(Before-and-after snapshots do not identify who made the changes.)",
             )
         writes = [c for c in reply.tool_calls if c.mutating]
         if writes:
@@ -1185,6 +1199,7 @@ class Engine:
     def _waiting(self) -> int | None:
         st = self.st
         active = ActiveWait.from_json(st.wait["active"])
+        deadline = datetime.fromisoformat(active.deadline)
         spec = active.spec.describe()
         while True:
             if self.sd.stop_requested():
@@ -1192,6 +1207,8 @@ class Engine:
             self.take_inbox()
             if st.phase != "WAITING" or not st.wait:
                 return None
+            if cap := self._budget_cap():
+                return self.pause("budget", cap)
             if st.wait.get("interrupted"):
                 note = prompts.wait_interrupted_note(spec)
                 outcome = "interrupted by an owner message"
@@ -1201,8 +1218,11 @@ class Engine:
                 note = prompts.wait_over_note(spec, result.detail, result.met)
                 outcome = result.detail
                 break
-            remaining = (datetime.fromisoformat(active.deadline) - self.now()).total_seconds()
-            self.clock.sleep(max(1.0, min(WAIT_POLL, remaining)))
+            seconds = min(WAIT_POLL, (deadline - self.now()).total_seconds(), self._wall_time_left())
+            if seconds > 0:
+                self.clock.sleep(seconds)
+        if cap := self._budget_cap():
+            return self.pause("budget", cap)
         pending = st.wait.get("pending") or new_pending()
         set_note(pending, "wait", note)
         st.pending = pending
@@ -1226,10 +1246,17 @@ class Engine:
     def _sleeping(self) -> int | None:
         st = self.st
         until = datetime.fromisoformat(st.sleep["until"])
-        while self.now() < until:
+        while True:
             if self.sd.stop_requested():
                 return None
-            self.clock.sleep(min(SLEEP_STEP, (until - self.now()).total_seconds()))
+            if cap := self._budget_cap():
+                return self.pause("budget", cap)
+            remaining = (until - self.now()).total_seconds()
+            if remaining <= 0:
+                break
+            seconds = min(SLEEP_STEP, remaining, self._wall_time_left())
+            if seconds > 0:
+                self.clock.sleep(seconds)
         resume = st.sleep.get("resume") or "IDLE"
         self.j.event("sleep_end", reason=st.sleep.get("reason"))
         st.sleep = None
@@ -1298,7 +1325,7 @@ class Engine:
     def _prune_turn_files(self, keep: int = 400) -> None:
         files = sorted(self.sd.turns.glob("*"), key=lambda p: p.stat().st_mtime)
         for p in files[:-keep] if len(files) > keep else []:
-            p.unlink(missing_ok=True)
+            unlink(self.sd.repo, p)
 
     def _bump(self, key: str) -> int:
         self.st.counters[key] = self.st.counters.get(key, 0) + 1
@@ -1391,7 +1418,7 @@ class Engine:
     def _stop(self) -> int:
         unsent = self.unsent_message()
         if unsent:
-            atomic_write_text(self.sd.unsent, unsent)
+            atomic_write_text(self.sd.unsent, unsent, root=self.sd.repo)
         detail = f"STOP file found; unsent message saved to {self.sd.unsent}" if unsent else "STOP file found"
         self.pause("stop", detail, resume=self.st.phase)
         self.j.console(f"Stopped at exchange {self.st.exchange}." + (f" Unsent message: {self.sd.unsent}" if unsent else ""))
@@ -1414,7 +1441,7 @@ class Engine:
         st.pause = {"reason": reason, "detail": detail, "resume": resume_phase, "at": iso(self.now())}
         st.phase = "PAUSED"
         self.save()
-        atomic_write_text(self.sd.paused, self.pause_summary())
+        atomic_write_text(self.sd.paused, self.pause_summary(), root=self.sd.repo)
         if reason != "stop":
             self.j.review(f"PAUSED ({reason}) at exchange {st.exchange}", detail)
             self.notify("paused", f"paused: {reason}", detail)

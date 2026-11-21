@@ -13,6 +13,7 @@ import textwrap
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -155,7 +156,7 @@ def test_an_interrupt_during_a_turn_aborts_it_and_stays_resumable(repo: Path, cl
     with pytest.raises(KeyboardInterrupt):
         eng.run()
     assert eng.backends["builder"].aborts == 1
-    assert State.load(repo / ".bridge/state.json").pending["in_flight"] is True
+    assert State.load(eng.sd.state).pending["in_flight"] is True
 
 
 # ----------------------------------------------------------------- 2, 3. what the planner may change
@@ -170,7 +171,7 @@ def test_a_replan_cannot_change_owner_only_settings(repo: Path, clock: FakeClock
     assert cfg.git_push == "never" and cfg.billing_mode == "subscription"
     log = review_log(repo)
     assert "RE-PLAN FAILED THE CHECKS TWICE" in log and "owner's to change" in log
-    assert not contract.drifted(cfg, State.load(repo / ".bridge/state.json").contract["hashes"])
+    assert not contract.drifted(cfg, State.load(eng.sd.state).contract["hashes"])
 
 
 def test_a_replan_that_touches_bridge_toml_waits_for_the_owner(repo: Path, clock: FakeClock) -> None:
@@ -422,7 +423,8 @@ def test_decide_with_questions_does_not_block_a_later_approve(repo: Path, fakes:
     fakes.scripts["builder"] = ["applied D1"]
     fakes.scripts["supervisor"] = [DONE]
     assert run("say", "use your recommendations", "--repo", str(repo)) == 0
-    assert State.load(repo / ".bridge/state.json").planning is None
+    state = State.load(StateDir(repo).state)
+    assert state.phase == "COMPLETE" and state.planning is None
     (repo / "docs/PRD.md").write_text((repo / "docs/PRD.md").read_text() + "\n<!-- owner edit -->\n")
     capsys.readouterr()
     assert run("approve", "--repo", str(repo)) == 0
@@ -559,16 +561,36 @@ def test_http_errors_stay_inside_the_watcher(repo: Path, tmp_path: Path) -> None
     assert b._safe("GET", "/question") is None
 
 
-def test_an_env_file_change_after_the_server_started_is_reported(repo: Path, tmp_path: Path) -> None:
+def test_an_env_file_change_after_the_server_started_is_reported(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rc = RoleConfig(role="builder", engine="opencode", model="anthropic/claude-opus-5-5", variant=None, timeout=60)
-    b = OpencodeBackend(rc, repo=repo, project="demo", port=4999, serve_log=tmp_path / "serve.log", env_extra={"KAGGLE_API_TOKEN": "new"})
-    b.server.is_up = lambda: True  # type: ignore[method-assign]
-    b.server.check_identity = lambda: "1.18.30"  # type: ignore[method-assign]
-    assert any("not started by agent-bridge" in w for w in b.health_check().warnings)
-    b.server.env_record.write_text(json.dumps({"env": "an older digest"}))
-    assert any("env_file changed" in w for w in b.health_check().warnings)
-    b.server.env_record.write_text(json.dumps({"env": b.server.env_digest()}))
-    assert not any("env_file" in w for w in b.health_check().warnings)
+    env_file = repo / "fixture.env"
+
+    def backend(port: int = 4999) -> OpencodeBackend:
+        b = OpencodeBackend(
+            rc, repo=repo, project="demo", port=port, serve_log=repo / ".bridge" / "serve.log",
+            env_extra=runtime.load_env_file(env_file),
+        )
+        monkeypatch.setattr(b.server, "is_up", lambda: True)
+        monkeypatch.setattr(b.server, "health", lambda: {"healthy": True, "version": "1.18.30"})
+        return b
+
+    env_file.write_text("FIXTURE_SETTING=old\n")
+    initial = backend()
+    assert any("not started by agent-bridge" in w for w in initial.health_check().warnings)
+    child = Mock(spec=subprocess.Popen, pid=123)
+    child.poll.return_value = None
+    with monkeypatch.context() as launch:
+        launch.setattr(initial.server, "is_up", Mock(side_effect=[False, True]))
+        launch.setattr(subprocess, "Popen", Mock(return_value=child))
+        assert initial.server.ensure() == child.pid
+    assert not any("env_file" in w for w in initial.health_check().warnings)
+
+    env_file.write_text("FIXTURE_SETTING=new\n")
+
+    assert any("env_file changed" in w for w in backend().health_check().warnings)
+    wrong_port = backend(port=5000).health_check().warnings
+    assert any("not started by agent-bridge" in w for w in wrong_port)
+    assert not any("env_file changed" in w for w in wrong_port)
 
 
 # ----------------------------------------------------------------- designed, now built

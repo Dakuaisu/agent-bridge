@@ -6,6 +6,7 @@ Reads every ledger and open-items format the three migrated projects use, plus a
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,8 +16,14 @@ from agent_bridge.contract import headings
 from agent_bridge.protocol import display_token
 
 _ID = re.compile(r"\b([A-Z][A-Z0-9]{0,6}-\d+[a-z]?)\b")
-_STATUS = re.compile(r"^\W*Status:\s*(.+)$", re.MULTILINE | re.IGNORECASE)
-_REVIEWED = re.compile(r"APPROVED|REJECTED|OWNER DECISION|SUPERSEDED|RESOLVED", re.IGNORECASE)
+_STATUS = re.compile(r"^[^\w\n]*Status\s*:[ \t]*(.*)$", re.MULTILINE | re.IGNORECASE)
+_OWNER_REVIEW = re.compile(r"^[^\w\n]*Owner review\s*:[ \t]*(.*)$", re.MULTILINE | re.IGNORECASE)
+_REVIEWED = re.compile(r"(?:APPROVED|REJECTED|OWNER DECISION|SUPERSEDED|RESOLVED)\b", re.IGNORECASE)
+_REVIEW_OUTCOME = re.compile(r"(?:ACCEPTED|APPROVED|REJECTED|SUPERSEDED|RESOLVED|DONE|COMPLETE[D]?)\b", re.IGNORECASE)
+_BLOCKED = re.compile(r"OWNER-BLOCKED\b", re.IGNORECASE)
+_RESOLVED_HEADING = re.compile(r"(?:^|[:(—]\s*)RESOLVED\b", re.IGNORECASE)
+_TABLE_TOKEN = re.compile(r"\\[\\|]|\|")
+_TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
 @dataclass
@@ -67,17 +74,58 @@ def _clean_title(title: str) -> str:
     return title.strip(" -—:") or title
 
 
+def _status_value(text: str) -> str:
+    return text.strip().lstrip("*_` ")
+
+
+def _table_cells(line: str) -> list[str]:
+    text = line.strip()
+    cells: list[str] = []
+    cell: list[str] = []
+    start = 0
+    found_pipe = False
+    for token in _TABLE_TOKEN.finditer(text):
+        cell.append(text[start:token.start()])
+        start = token.end()
+        if token.group() == "|":
+            found_pipe = True
+            if token.start() > 0:
+                cells.append("".join(cell).strip())
+            cell.clear()
+        else:
+            cell.append(token.group()[1:])
+    if not found_pipe:
+        return []
+    if cell or start < len(text):
+        cells.append(("".join(cell) + text[start:]).strip())
+    return cells
+
+
+def table_rows(text: str) -> Iterator[tuple[int, list[str], list[str]]]:
+    """Yield Markdown table body rows with their 1-based lines and headers."""
+    header: list[str] = []
+    previous: list[str] = []
+    for line, row in enumerate(text.splitlines(), 1):
+        cells = _table_cells(row)
+        if not cells:
+            header = []
+        elif len(previous) == len(cells) and all(_TABLE_RULE.fullmatch(cell) for cell in cells):
+            header = previous
+        elif header:
+            yield line, header, cells
+        previous = cells
+
+
 def ledger_items(path: Path) -> list[TodoItem]:
     items = []
     for line, title, body in _sections(_read(path)):
         status_m = _STATUS.search(body)
-        status = status_m.group(1).strip() if status_m else ""
+        status = _status_value(status_m.group(1)) if status_m else ""
         autonomous = "AUTONOMOUS DECISION" in title.upper() or "AUTONOMOUS DECISION" in status.upper()
         awaiting = "AWAITING OWNER" in status.upper()
         if not (autonomous or awaiting):
             continue
-        reviewed = bool(re.search(r"(?im)^\W*owner review\b", body)) or (bool(status) and bool(_REVIEWED.search(status)) and "AUTONOMOUS" not in status.upper())
-        if reviewed:
+        if _REVIEWED.match(status) or any(_REVIEW_OUTCOME.match(_status_value(m.group(1))) for m in _OWNER_REVIEW.finditer(body)):
             continue
         decided = re.search(r"(?im)^\W*Decided by:\s*(.+)$", body)
         items.append(
@@ -98,17 +146,18 @@ def open_items(path: Path) -> list[TodoItem]:
     items = []
     for line, title, body in _sections(text):
         status_m = _STATUS.search(body)
-        status = status_m.group(1) if status_m else ""
-        blocked = "OWNER-BLOCKED" in title.upper() or "OWNER-BLOCKED" in status.upper()
-        resolved = "RESOLVED" in title.upper() or "RESOLVED" in status.upper()
+        status = _status_value(status_m.group(1)) if status_m else ""
+        blocked = _BLOCKED.match(status) or _BLOCKED.search(title)
+        resolved = _REVIEWED.match(status) or (not status and _RESOLVED_HEADING.search(title))
         if blocked and not resolved:
-            items.append(TodoItem("blocked", _ident(title, line), re.sub(r"[:(]?\s*OWNER-BLOCKED.*$", "", title).strip(" :-—") or title, path, line))
-    for i, row in enumerate(text.splitlines(), 1):
-        if row.lstrip().startswith("|") and "OWNER-BLOCKED" in row.upper() and "RESOLVED" not in row.upper():
-            cells = [c.strip() for c in row.strip().strip("|").split("|")]
-            if len(cells) >= 2:
-                summary = re.sub(r"^OWNER-BLOCKED:?\s*", "", cells[1])
-                items.append(TodoItem("blocked", cells[0] or f"line {i}", summary[:160] + ("..." if len(summary) > 160 else ""), path, i))
+            items.append(TodoItem("blocked", _ident(title, line), re.sub(r"[:(]?\s*OWNER-BLOCKED.*$", "", title, flags=re.IGNORECASE).strip(" :-—") or title, path, line))
+    for i, header, cells in table_rows(text):
+        if len(cells) < 2:
+            continue
+        status = next((cell for column, cell in zip(header, cells) if column.casefold() == "status"), cells[1])
+        if _BLOCKED.match(_status_value(status)):
+            summary = re.sub(r"^OWNER-BLOCKED\b:?\s*", "", cells[1], flags=re.IGNORECASE) or status
+            items.append(TodoItem("blocked", cells[0] or f"line {i}", summary[:160] + ("..." if len(summary) > 160 else ""), path, i))
     return items
 
 

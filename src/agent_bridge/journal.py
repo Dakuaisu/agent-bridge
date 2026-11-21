@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge.clock import Clock, iso
+from agent_bridge.safe_write import open_append
 from agent_bridge.statedir import StateDir
 
 RULE = "=" * 70
@@ -27,16 +28,19 @@ class Journal:
         self._listeners.append(fn)
 
     def _append(self, path: Path, text: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, path.open("a", encoding="utf-8") as f:
+        with self._lock, open_append(self.sd.repo, path) as f:
             f.write(text)
             f.flush()
 
     def event(self, kind: str, **fields: Any) -> dict[str, Any]:
         record = {"ts": iso(self.clock.now()), "kind": kind, **fields}
-        self._append(self.sd.events, json.dumps(record, ensure_ascii=False, default=str) + "\n")
-        for listener in self._listeners:
-            listener(record)
+        encoded = json.dumps(record, ensure_ascii=False, default=str)
+        self._append(self.sd.events, encoded + "\n")
+        for listener in tuple(self._listeners):
+            try:
+                listener(json.loads(encoded))
+            except Exception:  # BROAD_EXCEPT_OK: optional callbacks must not interrupt the persisted journal.
+                continue
         return record
 
     def transcript(self, heading: str, text: str) -> None:
@@ -66,15 +70,19 @@ def read_events(path: Path, tail_bytes: int | None = None) -> list[dict[str, Any
     records = []
     try:
         if tail_bytes is None:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
         else:
+            if tail_bytes <= 0:
+                return records
             with path.open("rb") as f:
                 size = f.seek(0, 2)
-                f.seek(max(0, size - tail_bytes))
-                data = f.read()
-            lines = data.decode("utf-8", errors="replace").splitlines()
-            if size > tail_bytes and lines:
-                lines = lines[1:]
+                offset = max(0, size - tail_bytes)
+                f.seek(max(0, offset - 1))
+                partial = offset > 0 and f.read(1) != b"\n"
+                data = f.read(size - offset)
+            if partial:
+                _, _, data = data.partition(b"\n")
+            lines = data.decode("utf-8", errors="replace").split("\n")
     except FileNotFoundError:
         return records
     for line in lines:

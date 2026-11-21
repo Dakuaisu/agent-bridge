@@ -36,10 +36,16 @@ In a terminal, that opens the terminal UI on the current folder's project:
 | `o` | owner to-do |
 | `p` | report |
 | `l` | logs |
-| `e` | change engines and models per role |
+| `e` | change engines, models and effort per role |
 | `:` | every command |
 | `?` | help |
 | `q` | quit |
+
+When a drafted plan is ready, `a` opens its approval dialog. The default **Approve + 1**
+approves the plan and starts at most one exchange (`approve --loop 1`); a pause or completion
+can stop it sooner. **Approve only** records the approval without starting the loop. **More...**
+offers the plan and an unlimited run; the unlimited choice requires a separate confirmation,
+with **Cancel** selected first. Escape closes the current dialog without taking its action.
 
 Quitting the UI never stops the bridge. Each action runs an `agent-bridge` command in
 the background, and its output is kept under `~/.local/state/agent-bridge/ui/`. Run
@@ -67,6 +73,14 @@ runs until PROJECT COMPLETE or a pause. `new --auto-approve --background` plans 
 on the planner's recommendations without you; every choice it makes is logged as an
 AUTONOMOUS DECISION for review.
 
+The CLI's `approve` default remains unlimited, unlike the UI's one-exchange default. Use
+`agent-bridge approve --no-run` to approve without starting, or
+`agent-bridge approve --loop 1 --background` to approve and run at most one exchange detached.
+You can use any positive count with `--loop N`; `--background` preserves that limit. The same
+applies to `agent-bridge decide docs/OWNER_REVIEW.md --loop N --background`. Without `--loop`,
+either detached command retains its unlimited default. `--no-run` and `--background` cannot be
+combined.
+
 ### An existing repo with a PRD and a CLAUDE.md
 
 ```
@@ -89,6 +103,16 @@ To change the engines of an existing project, press `e` in the UI, or run
 
 It refuses while a bridge is running.
 
+In the `e` dialog, use Tab or Up/Down to reach each role's effort, then Left/Right (or
+`h`/`l`) to choose `default`, `low`, `medium`, `high`, `xhigh`, or `max`. A current
+custom value remains available in its selector. `default` clears the role's effort;
+the choices depend on the engine and model. Effort can be changed on its own or along
+with an engine/model change. Unchanged effort is left to the command's normal behavior
+when changing a model. Press Ctrl-S to apply, or Esc to cancel.
+
+The corresponding command flags are `--planner-effort VALUE`, `--supervisor-effort VALUE`,
+and `--builder-effort VALUE`; for example, `agent-bridge engines --builder-effort max`.
+
 The engine combinations, the default models and what each combination enforces are in
 the README, under [Engines](../README.md#engines).
 
@@ -105,9 +129,12 @@ the README, under [Engines](../README.md#engines).
 | `report` | the owner-review report (also written at PROJECT COMPLETE) |
 | `pin --builder ID` / `pin --new-builder` | adopt or reset a session |
 
-Everything lives in `.bridge/`: `loop.log` holds every message as delivered,
-`review.log` holds the warnings, and `state.json` lets a stopped run resume where it
-left off.
+Logs, plans, and reports stay in the repo's `.bridge/`: `loop.log` holds every
+message as delivered, and `review.log` holds the warnings. The `state.json` that
+resumes a stopped run and the `lock` that prevents concurrent runs live outside the
+repo, in its directory under `${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/repos/`.
+If you still have `.bridge/state.json`, follow the
+[protected state upgrade](MIGRATION.md#protected-state-upgrade) before resuming.
 
 ## Evidence, alerts and limits for unattended runs
 

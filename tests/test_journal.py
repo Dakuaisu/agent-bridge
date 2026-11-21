@@ -69,3 +69,51 @@ def test_read_events_skips_damaged_lines(repo: Path, clock: FakeClock) -> None:
     journal.event("b")
     assert [r["kind"] for r in read_events(sd.events)] == ["a", "b"]
     assert read_events(repo / "none.jsonl") == []
+
+
+def test_failing_listener_does_not_interrupt_other_listeners(repo: Path, clock: FakeClock) -> None:
+    sd, journal = make(repo, clock)
+    seen: list[dict] = []
+
+    def fail(record: dict) -> None:
+        raise RuntimeError("listener unavailable")
+
+    journal.add_listener(fail)
+    journal.add_listener(seen.append)
+    record = journal.event("owner_message", text="hello")
+
+    assert seen == read_events(sd.events) == [record]
+
+
+def test_listener_mutations_do_not_escape_its_snapshot(repo: Path, clock: FakeClock) -> None:
+    sd, journal = make(repo, clock)
+    argv = ["run"]
+    seen: list[dict] = []
+
+    def mutate(record: dict) -> None:
+        record["argv"].append("changed")
+        record["kind"] = "changed"
+
+    journal.add_listener(mutate)
+    journal.add_listener(seen.append)
+    record = journal.event("launch", argv=argv)
+
+    assert argv == ["run"]
+    assert seen == read_events(sd.events) == [record]
+
+
+def test_tail_keeps_first_event_on_a_line_boundary(tmp_path: Path) -> None:
+    events = tmp_path / "events.jsonl"
+    suffix = b'{"kind":"b"}\n{"kind":"c"}\n'
+    events.write_bytes(b'{"kind":"a"}\n' + suffix)
+
+    assert [record["kind"] for record in read_events(events, tail_bytes=len(suffix))] == ["b", "c"]
+    assert [record["kind"] for record in read_events(events, tail_bytes=len(suffix) - 1)] == ["c"]
+
+
+def test_jsonl_payload_can_contain_unicode_line_separator(tmp_path: Path) -> None:
+    events = tmp_path / "events.jsonl"
+    payload = "one\u2028two"
+    events.write_text(json.dumps({"kind": "message", "text": payload}, ensure_ascii=False) + "\n")
+
+    assert read_events(events) == [{"kind": "message", "text": payload}]

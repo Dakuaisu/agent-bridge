@@ -620,6 +620,12 @@ class Viewer(Modal):
         hints(cv, fy, x + 2, items, x + w - 2 - len(pos) - 2)
         cv.put(fy, x + w - 2 - len(pos), pos, T.FAINT)
 
+    def paste(self, text: str) -> bool:
+        if self.search is None:
+            return False
+        self.search.insert(" ".join(text.replace("\t", " ").splitlines()))
+        return True
+
     def key(self, name: str, app: App) -> None:
         if self.search is not None:
             if name == "esc":

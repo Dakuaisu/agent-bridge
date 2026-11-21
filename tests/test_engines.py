@@ -11,7 +11,7 @@ import tui_scenes as S
 from agent_bridge import contract
 from agent_bridge.config import config_from_dict, load_config, render_config_template, rewrite_roles
 from agent_bridge.engine import State
-from agent_bridge.statedir import BridgeLock
+from agent_bridge.statedir import BridgeLock, StateDir
 from agent_bridge.tui.modals import Form
 
 from test_cli import Fakes, contract_files, fakes, run  # noqa: F401  (fixture re-export)
@@ -59,10 +59,11 @@ def adopted(repo: Path) -> None:
 
 def test_engines_shows_and_changes_and_reapproves(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:  # noqa: F811
     adopted(repo)
-    st = State.load(repo / ".bridge/state.json")
+    sd = StateDir(repo)
+    st = State.load(sd.state)
     st.sessions["builder"] = {"engine": "claude-code", "id": "b-1", "closed": False}
     st.sessions["supervisor"] = {"engine": "claude-code", "id": "s-1", "closed": False}
-    st.save(repo / ".bridge/state.json")
+    st.save(sd.state)
     capsys.readouterr()
     assert run("engines", "--repo", str(repo)) == 0
     assert "builder:     claude-code claude-opus-5-5" in capsys.readouterr().out
@@ -73,7 +74,7 @@ def test_engines_shows_and_changes_and_reapproves(repo: Path, fakes: Fakes, caps
     assert cfg.role("builder").engine == "opencode" and 4100 <= (cfg.opencode.port or 0) < 4200
     ledger = (repo / "docs/DECISIONS.md").read_text()
     assert "Engines changed by the owner" in ledger and "OWNER DECISION (agent-bridge engines)" in ledger
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(sd.state)
     assert st.sessions["builder"]["closed"] is True and st.sessions["supervisor"]["closed"] is False
     assert contract.drifted(cfg, st.contract["hashes"]) == []
     assert run("engines", "--builder", "opencode:claude-opus-5-5", "--repo", str(repo)) == 0
@@ -87,13 +88,13 @@ def test_engines_does_not_approve_other_changes(repo: Path, fakes: Fakes, capsys
     assert run("engines", "--planner", "claude-code:claude-haiku-4-5-20251001", "--repo", str(repo)) == 0
     assert "the contract also changed elsewhere" in capsys.readouterr().out
     assert "Engines changed by the owner" not in (repo / "docs/DECISIONS.md").read_text()
-    st = State.load(repo / ".bridge/state.json")
+    st = State.load(StateDir(repo).state)
     assert sorted(contract.drifted(load_config(repo / "bridge.toml"), st.contract["hashes"])) == ["bridge.toml", "docs/PRD.md"]
 
 
 def test_engines_refuses_while_running_and_rejects_bad_specs(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:  # noqa: F811
     adopted(repo)
-    lock = BridgeLock(repo / ".bridge/lock")
+    lock = BridgeLock(StateDir(repo).lock)
     lock.acquire({"argv": ["run"]})
     try:
         assert run("engines", "--builder", "opencode:anthropic/claude-opus-5-5", "--repo", str(repo)) == 2

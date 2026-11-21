@@ -6,8 +6,10 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime
+from itertools import count
 from pathlib import Path
-from typing import Any
+from agent_bridge.safe_write import reserve, unlink
+from typing import Any, Final
 
 from agent_bridge import owner
 from agent_bridge.config import Config, format_duration
@@ -17,16 +19,29 @@ from agent_bridge.repo import Repo
 from agent_bridge.statedir import StateDir, atomic_write_text, read_json
 
 WARNING_GROUPS = [
-    ("Tripwire: a read-only role's turn changed the repo or used write tools", re.compile(r"TURN CHANGED THE REPO|USED WRITE TOOLS")),
-    ("Served-model mismatches", re.compile(r"MODEL MISMATCH")),
-    ("Contract drift", re.compile(r"CONTRACT CHANGED")),
-    ("Danger commands", re.compile(r"DANGER COMMAND")),
-    ("Commit attribution and authors", re.compile(r"COMMIT (?:ATTRIBUTION|AUTHOR)|REMOTE REFS MOVED")),
-    ("Question tool aborts", re.compile(r"QUESTION TOOL")),
-    ("Usage limits", re.compile(r"USAGE LIMIT")),
-    ("Pauses", re.compile(r"PAUSED")),
+    ("Tripwire: a read-only role's turn changed the repo or used write tools", re.compile(
+        r"(?:(?:PLANNER|SUPERVISOR) (?:TURN CHANGED THE REPO|USED WRITE TOOLS)"
+        r"|REPO CHANGED DURING (?:PLANNER|SUPERVISOR) TURN)\b"
+    )),
+    ("Served-model mismatches", re.compile(r"MODEL MISMATCH\b")),
+    ("Contract drift", re.compile(r"CONTRACT CHANGED\b")),
+    ("Danger commands", re.compile(r"DANGER COMMAND\b")),
+    ("Commit attribution and authors", re.compile(r"(?:COMMIT (?:ATTRIBUTION|AUTHOR)|REMOTE REFS MOVED)\b")),
+    ("Question tool aborts", re.compile(r"QUESTION TOOL\b")),
+    ("Usage limits", re.compile(r"USAGE LIMIT\b")),
+    ("Pauses", re.compile(r"(?:PAUSED|RE-PLAN CAP REACHED)\b")),
 ]
 _REVIEW_ENTRY = re.compile(r"^=== (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*?) ===$", re.MULTILINE)
+# Match full writer headings so similarly worded warnings stay visible.
+_ROUTINE_REVIEW_HEADING: Final = re.compile(
+    r"CONTRACT APPROVED \((?:owner|planner \(the owner chose --auto-approve\))\)"
+    r"|CONTRACT RE-APPROVED \(owner\)"
+    r"|PLAN CHANGE PC-[0-9]{3,} APPROVED by the owner"
+    r"|PHASE RECORDED AS COMPLETE: .+ \(owner, DEC-[0-9]+\)"
+    r"|PHASE COMPLETE: .+ \(verified by the supervisor at exchange [0-9]+\)"
+    r"|PROJECT COMPLETE at exchange [0-9]+"
+    r"|(?:BUILDER|PLANNER) ROTATED \(.+\)"
+)
 
 
 def github_base(url: str | None) -> str | None:
@@ -80,19 +95,10 @@ def parse_results(path: Path) -> tuple[list[dict[str, str]], str | None]:
         text = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return [], f"there is no results register ({path.name} does not exist)"
-    rows: list[dict[str, str]] = []
-    header: list[str] | None = None
-    for line in text.splitlines():
-        if not line.strip().startswith("|"):
-            header = None if not line.strip() else header
-            continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if all(re.fullmatch(r":?-{3,}:?", c) for c in cells if c):
-            continue
-        if header is None:
-            header = [c.lower() for c in cells]
-            continue
-        rows.append({header[i] if i < len(header) else f"col{i}": c for i, c in enumerate(cells)})
+    rows = [
+        {header[i].lower() if i < len(header) else f"col{i}": cell for i, cell in enumerate(cells)}
+        for _, header, cells in owner.table_rows(text)
+    ]
     if not rows:
         return [], f"the results register ({path.name}) has no rows"
     return rows, None
@@ -114,12 +120,30 @@ def review_entries(path: Path, since: str | None) -> list[tuple[str, str]]:
     return [(m.group(1), m.group(2)) for m in _REVIEW_ENTRY.finditer(text) if m.group(1) >= cutoff]
 
 
+def review_warnings(path: Path, since: str | None) -> list[tuple[str, str]]:
+    """Read warnings without removing routine approvals or milestones from the audit."""
+    return [(ts, title) for ts, title in review_entries(path, since) if not _ROUTINE_REVIEW_HEADING.fullmatch(title)]
+
+
 def write_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, out: Path | None = None) -> Path:
-    sd.reports.mkdir(parents=True, exist_ok=True)
-    path = out or sd.reports / f"{now:%Y%m%d-%H%M%S}.md"
-    atomic_write_text(path, render_report(cfg, sd, state, now=now, report_dir=path.parent))
-    if out is None:
-        atomic_write_text(sd.report, render_report(cfg, sd, state, now=now, report_dir=sd.report.parent))
+    if out is not None:
+        atomic_write_text(out, render_report(cfg, sd, state, now=now, report_dir=out.parent), root=sd.repo)
+        return out
+    text = render_report(cfg, sd, state, now=now, report_dir=sd.reports)
+    for n in count():
+        suffix = f"-{n:04d}" if n else ""
+        path = sd.reports / f"{now:%Y%m%d-%H%M%S}{suffix}.md"
+        try:
+            reserve(sd.repo, path)
+        except FileExistsError:
+            continue
+        try:
+            atomic_write_text(path, text, root=sd.repo)
+        except OSError:
+            unlink(sd.repo, path)
+            raise
+        break
+    atomic_write_text(sd.report, render_report(cfg, sd, state, now=now, report_dir=sd.report.parent), root=sd.repo)
     return path
 
 
@@ -158,8 +182,16 @@ def render_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, repor
         r = cfg.role(role)
         enforced = "n/a (writes)" if role == "builder" else ("enforced: --tools Read,Grep,Glob" if r.engine == "claude-code" else "read-only by instruction only")
         lines.append(f"- {role}: {r.engine} {r.engine_model()}; read-only: {enforced}")
-    warnings = review_entries(sd.review_log, contract_info.get("approved_at"))
-    lines += [f"- Warnings in review.log since approval: {len(warnings)}", ""]
+    since = contract_info.get("approved_at")
+    rotations = sorted(
+        (p for p in sd.review_log.parent.glob("review.log.*") if re.fullmatch(r"\.[1-9][0-9]*", p.suffix) and not p.is_symlink() and p.is_file()),
+        key=lambda p: int(p.suffix[1:]),
+        reverse=True,
+    )
+    review_logs = [*rotations, sd.review_log]
+    warnings = [entry for path in review_logs for entry in review_warnings(path, since)]
+    scope = "since approval" if since else "without an approval cutoff"
+    lines += [f"- Warnings in review.log {scope}: {len(warnings)} (including retained rotations)", ""]
 
     lines += [f"## 2. Decisions to review ({len(found['decisions'])})", ""]
     for i in found["decisions"]:
@@ -218,14 +250,17 @@ def render_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, repor
                 lines.append("None.")
             lines.append("")
 
-    lines += ["## 6. Warnings since the contract was approved", ""]
+    lines += ["## 6. Warnings since the contract was approved" if since else "## 6. Warnings", ""]
+    lines.append(f"Approval cutoff (inclusive): `{since}`." if since else "No approval cutoff: no contract approval timestamp is recorded.")
+    lines += ["Only retained logs are included; older entries may have been rotated out.", ""]
     grouped: dict[str, list[tuple[str, str]]] = {}
     for ts, title in warnings:
-        name = next((n for n, rx in WARNING_GROUPS if rx.search(title)), "Other")
+        name = next((n for n, rx in WARNING_GROUPS if rx.match(title)), "Other")
         grouped.setdefault(name, []).append((ts, title))
     for name, entries in grouped.items():
-        lines += [f"### {name} ({len(entries)})", ""] + [f"- {ts} {title}" for ts, title in entries[-20:]] + [""]
+        lines += [f"### {name} ({len(entries)})", ""] + [f"- {ts} {title}" for ts, title in entries] + [""]
     if not grouped:
         lines += ["None.", ""]
-    lines.append(f"Full detail: {link.file(sd.review_log, None)} and {link.file(sd.loop_log, None)}.")
+    sources = [link.file(path, None) for path in review_logs if path.is_file()] + [link.file(sd.loop_log, None)]
+    lines.append(f"Full detail: {', '.join(sources)}.")
     return "\n".join(lines) + "\n"

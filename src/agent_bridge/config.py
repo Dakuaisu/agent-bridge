@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
-from typing import Any
+from typing import Any, overload
 
 CONFIG_NAME = "bridge.toml"
 SCHEMA_VERSION = 1
@@ -224,15 +224,25 @@ class _Table:
             return default
         return value
 
-    def duration(self, key: str, default: int | None) -> int | None:
+    @overload
+    def duration(self, key: str, default: int, *, positive: bool = False) -> int: ...
+
+    @overload
+    def duration(self, key: str, default: None, *, positive: bool = False) -> int | None: ...
+
+    def duration(self, key: str, default: int | None, *, positive: bool = False) -> int | None:
         self.used.add(key)
         if key not in self.data:
             return default
         try:
-            return parse_duration(self.data[key])
+            seconds = parse_duration(self.data[key])
         except ValueError as e:
             self._bad(key, str(e))
             return default
+        if positive and seconds == 0:
+            self._bad(key, "must be positive; got 0")
+            return default
+        return seconds
 
     def positive_int(self, key: str, default: int | None) -> int | None:
         value = self.get(key, int, default)
@@ -317,7 +327,7 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
         supervisor_rules=opt_path("supervisor_rules"),
         env_file=opt_path("env_file"),
         verify=pt.get("verify", str, None) or None,
-        verify_timeout=pt.duration("verify_timeout", 900) or 900,
+        verify_timeout=pt.duration("verify_timeout", 900, positive=True),
     )
     pt.finish()
 
@@ -331,13 +341,13 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
             problems.append(f"{role}.model: must not be empty")
             model = d["model"]
         default_variant = d["variant"] if (engine, model) == (d["engine"], d["model"]) else None
-        variant = rt.get("variant", str, default_variant)
+        variant = rt.get("variant", str, default_variant) or None
         if engine == "claude-code" and variant is not None and variant not in CLAUDE_EFFORTS:
             problems.append(f"{role}.variant: Claude Code effort must be one of {', '.join(CLAUDE_EFFORTS)}; got {variant!r}")
             variant = None
-        timeout = rt.duration("timeout", parse_duration(d["timeout"]))
+        timeout = rt.duration("timeout", parse_duration(d["timeout"]), positive=True)
         rt.finish()
-        roles[role] = RoleConfig(role=role, engine=engine, model=model, variant=variant, timeout=timeout or 1)
+        roles[role] = RoleConfig(role=role, engine=engine, model=model, variant=variant, timeout=timeout)
 
     ot = _Table(top.get("opencode", dict, {}), "opencode", problems)
     opencode = OpencodeConfig(port=ot.positive_int("port", None), accept=ot.get("accept", str, "1.18"))
@@ -355,7 +365,7 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
     gt.finish()
 
     wt = _Table(top.get("waits", dict, {}), "waits", problems)
-    wait_max = wt.duration("max", 86400) or 86400
+    wait_max = wt.duration("max", 86400)
     wt.finish()
 
     bu = _Table(top.get("budget", dict, {}), "budget", problems)
@@ -434,8 +444,9 @@ def _positive_number(table: _Table, key: str) -> float | None:
 
 
 def toml_str(value: str) -> str:
-    """A TOML basic string. JSON string escaping is a subset of TOML's."""
-    return json.dumps(value)
+    """A TOML basic string, without JSON's surrogate pairs for non-BMP characters."""
+    quoted = json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    return quoted.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def render_config_template(
@@ -553,17 +564,29 @@ def _activate_table(lines: list[str], table: str) -> None:
             return
 
 
-def rewrite_roles(text: str, roles: dict[str, tuple[str, str]], *, opencode_port: int | None = None) -> str:
-    """bridge.toml with new engines and models for some roles; everything else, comments included, unchanged.
+def rewrite_roles(
+    text: str,
+    roles: dict[str, tuple[str, str]],
+    *,
+    efforts: dict[str, str | None] | None = None,
+    opencode_port: int | None = None,
+) -> str:
+    """Update role settings without reserializing the rest of bridge.toml.
 
-    A role keeps its default effort only on its default engine and model (DEC-015)."""
-    lines = text.splitlines()
+    Model changes without an effort override use the existing role defaults (DEC-015).
+    An explicit None writes an empty variant so even an inherited effort is cleared.
+    """
+    overrides = efforts or {}
+    lines = text.replace("\r\n", "\n").removesuffix("\n").split("\n") if text else []
     for role, (engine, model) in roles.items():
-        default = ROLE_DEFAULTS[role]
-        variant = default["variant"] if (engine, model) == (default["engine"], default["model"]) and engine == "claude-code" else None
         _set_key(lines, role, "engine", toml_str(engine))
         _set_key(lines, role, "model", toml_str(model))
-        _set_key(lines, role, "variant", toml_str(variant) if variant else None)
+        if role not in overrides:
+            default = ROLE_DEFAULTS[role]
+            variant = default["variant"] if (engine, model) == (default["engine"], default["model"]) and engine == "claude-code" else None
+            _set_key(lines, role, "variant", toml_str(variant) if variant else None)
+    for role, variant in overrides.items():
+        _set_key(lines, role, "variant", toml_str(variant or ""))
     if opencode_port is not None:
         _activate_table(lines, "opencode")
         _set_key(lines, "opencode", "port", str(opencode_port))

@@ -10,10 +10,13 @@ import json
 import os
 import re
 import socket
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+
+from agent_bridge.safe_write import ensure_directory, replace, unlink
 
 
 def _umask() -> int:
@@ -25,9 +28,14 @@ def _umask() -> int:
 _UMASK = _umask()
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, root: Path | None = None) -> None:
     """Write via a temp file and rename. A symlink keeps pointing at its (rewritten) target, the file keeps its
     mode (new files get the umask's), and a file that used CRLF line endings keeps them."""
+    if root is not None:
+        from agent_bridge.safe_write import atomic_write
+
+        atomic_write(root, path, text)
+        return
     path = Path(os.path.realpath(path)) if Path(path).is_symlink() else Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -53,8 +61,8 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
-    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n")
+def atomic_write_json(path: Path, data: Any, *, root: Path | None = None) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n", root=root)
 
 
 def state_home() -> Path:
@@ -84,7 +92,7 @@ class LockHeld(Exception):
 
 
 class BridgeLock:
-    """flock on .bridge/lock. The OS drops it when the process dies, so a crash never leaves it stale."""
+    """flock on the external StateDir.lock. The OS drops it when the process dies."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -92,12 +100,19 @@ class BridgeLock:
 
     def acquire(self, info: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError(f"unsafe lock file: {self.path}")
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             raise LockHeld(read_lock_info(self.path)) from None
+        except OSError:
+            os.close(fd)
+            raise
         record = {"pid": os.getpid(), "host": socket.gethostname(), **info}
         os.ftruncate(fd, 0)
         os.write(fd, (json.dumps(record) + "\n").encode())
@@ -133,8 +148,11 @@ def lock_holder(path: Path) -> dict[str, Any] | None:
     """Who holds the lock, or None. Probes with a non-blocking flock; never blocks or steals."""
     if not path.exists():
         return None
-    fd = os.open(path, os.O_RDWR)
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(f"unsafe lock file: {path}")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -160,18 +178,29 @@ class StateDir:
         self.repo = Path(repo)
         self.root = self.repo / ".bridge"
         self.control = control_dir(self.repo)
+        if self.control.resolve().is_relative_to(self.repo.resolve()):
+            raise OSError("agent-bridge control directory must be outside the repository")
+        if self.control.is_symlink():
+            raise OSError(f"unsafe control directory: {self.control}")
+        self.control.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if self.control.is_symlink() or self.control.stat().st_uid != os.geteuid():
+            raise OSError(f"unsafe control directory: {self.control}")
+        self.control.chmod(0o700)
+        if (self.root / "state.json").exists() and not (self.control / "state.json").exists():
+            raise OSError(f"legacy state requires manual migration: {self.root / 'state.json'}")
 
     def ensure(self) -> None:
-        for d in (self.root, self.plan, self.plan / "changes", self.turns, self.inbox, self.reports):
-            d.mkdir(parents=True, exist_ok=True)
+        for d in (self.root, self.plan, self.plan / "changes", self.turns, self.reports):
+            ensure_directory(self.repo, d)
+        ensure_directory(self.control, self.inbox)
 
     @property
     def state(self) -> Path:
-        return self.root / "state.json"
+        return self.control / "state.json"
 
     @property
     def lock(self) -> Path:
-        return self.root / "lock"
+        return self.control / "lock"
 
     @property
     def events(self) -> Path:
@@ -259,22 +288,21 @@ class StateDir:
         return self.stop_now_file.exists()
 
     def request_stop(self, now: bool = False) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.stop_file.touch()
+        atomic_write_text(self.stop_file, "", root=self.repo)
         if now:
-            self.stop_now_file.touch()
+            atomic_write_text(self.stop_now_file, "", root=self.repo)
 
     def clear_stop(self) -> None:
-        self.stop_file.unlink(missing_ok=True)
-        self.stop_now_file.unlink(missing_ok=True)
+        unlink(self.repo, self.stop_file)
+        unlink(self.repo, self.stop_now_file)
 
     # -- owner inbox: say, approvals and decisions docs, queued for the running loop
 
     def inbox_put(self, kind: str, payload: dict[str, Any], stamp: str) -> Path:
-        self.inbox.mkdir(parents=True, exist_ok=True)
+        ensure_directory(self.control, self.inbox)
         seq = len(list(self.inbox.glob("*.json")))
         path = self.inbox / f"{stamp.replace(':', '').replace('-', '')}-{os.getpid()}-{seq:03d}-{kind}.json"
-        atomic_write_json(path, {"kind": kind, "queued": stamp, **payload})
+        atomic_write_json(path, {"kind": kind, "queued": stamp, **payload}, root=self.control)
         return path
 
     def inbox_peek(self) -> list[InboxItem]:
@@ -289,18 +317,18 @@ class StateDir:
     def inbox_set_aside(self, item: InboxItem, error: str) -> Path:
         """A queued item that failed: kept for the owner in inbox/failed/, never retried automatically."""
         failed = self.inbox / "failed"
-        failed.mkdir(parents=True, exist_ok=True)
+        ensure_directory(self.control, failed)
         target = failed / item.path.name
         with contextlib.suppress(FileNotFoundError):
-            os.replace(item.path, target)
-        (failed / f"{item.path.stem}.error.txt").write_text(error + "\n", encoding="utf-8")
+            replace(self.control, item.path, target)
+        atomic_write_text(failed / f"{item.path.stem}.error.txt", error + "\n", root=self.control)
         return target
 
     def inbox_ack(self, item: InboxItem) -> None:
         done = self.inbox / "delivered"
-        done.mkdir(parents=True, exist_ok=True)
+        ensure_directory(self.control, done)
         with contextlib.suppress(FileNotFoundError):
-            os.replace(item.path, done / item.path.name)
+            replace(self.control, item.path, done / item.path.name)
 
     def iter_turn_files(self) -> Iterator[Path]:
         return iter(sorted(self.turns.glob("*.jsonl")))

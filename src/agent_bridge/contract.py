@@ -162,9 +162,9 @@ def unified_diff(cfg: Config, results: list[EditResult]) -> str:
     return "".join(out)
 
 
-def write_results(results: list[EditResult]) -> None:
+def write_results(results: list[EditResult], *, root: Path | None = None) -> None:
     for r in results:
-        atomic_write_text(r.path, r.after)
+        atomic_write_text(r.path, r.after, root=root)
 
 
 @dataclass
@@ -308,29 +308,29 @@ def _next(pattern: re.Pattern[str], text: str) -> int:
     return max((int(m.group(1)) for m in pattern.finditer(text)), default=0) + 1
 
 
-def _append(path: Path, header: str, entry: str) -> int:
+def _append(path: Path, header: str, entry: str, *, root: Path | None = None) -> int:
     text = _read(path)
     if not text.strip():
         text = header
     if not text.endswith("\n"):
         text += "\n"
     text += "\n" + entry
-    atomic_write_text(path, text)
+    atomic_write_text(path, text, root=root)
     return text[: text.rindex(entry)].count("\n") + 1
 
 
-def append_decision(path: Path, *, title: str, decided_by: str, status: str, body: str, change: str | None = None) -> tuple[str, int]:
+def append_decision(path: Path, *, title: str, decided_by: str, status: str, body: str, change: str | None = None, root: Path | None = None) -> tuple[str, int]:
     """A ledger entry; the bridge writes the heading, Decided by, Status and Change lines."""
     dec = f"DEC-{_next(_DEC, _read(path)):03d}"
     lines = [f"## {dec} {title}", f"- Decided by: {decided_by}", f"- Status: {status}"]
     if change:
         lines.append(f"- Change: {change}")
     entry = "\n".join(lines) + "\n\n" + body.strip() + "\n"
-    line = _append(path, "# Decisions\n", entry)
+    line = _append(path, "# Decisions\n", entry, root=root)
     return dec, line
 
 
-def set_decision_status(path: Path, dec: str, status: str) -> bool:
+def set_decision_status(path: Path, dec: str, status: str, *, root: Path | None = None) -> bool:
     text = _read(path)
     m = re.search(rf"^##\s+{re.escape(dec)}\b.*$", text, re.MULTILINE)
     if not m:
@@ -343,7 +343,7 @@ def set_decision_status(path: Path, dec: str, status: str) -> bool:
         section = _STATUS_LINE.sub(lambda m: f"- Status: {status}", section, count=1)
     else:
         section = f"\n- Status: {status}" + section
-    atomic_write_text(path, text[: m.end()] + section + text[end:])
+    atomic_write_text(path, text[: m.end()] + section + text[end:], root=root)
     return True
 
 
@@ -367,15 +367,15 @@ def seeded_decisions(text: str) -> list[str]:
     return [f"DEC-{int(m.group(1)):03d}" for m in _DEC.finditer(text)]
 
 
-def append_open_item(path: Path, *, title: str, status: str, body: str) -> tuple[str, int]:
+def append_open_item(path: Path, *, title: str, status: str, body: str, root: Path | None = None) -> tuple[str, int]:
     item = f"OPEN-{_next(_OPEN, _read(path)):03d}"
     entry = f"## {item} {title}\n- Status: {status}\n- Recorded by: agent-bridge\n\n{body.strip()}\n"
-    line = _append(path, "# Open items\n\nStatus: OPEN, OWNER-BLOCKED or RESOLVED.\n", entry)
+    line = _append(path, "# Open items\n\nStatus: OPEN, OWNER-BLOCKED or RESOLVED.\n", entry, root=root)
     return item, line
 
 
-def set_open_status(path: Path, item: str, status: str) -> bool:
-    return set_decision_status(path, item, status)
+def set_open_status(path: Path, item: str, status: str, *, root: Path | None = None) -> bool:
+    return set_decision_status(path, item, status, root=root)
 
 
 # -- CLAUDE.md block, AGENTS.md, .gitignore
@@ -457,5 +457,5 @@ def ensure_gitignore(repo: Path, entries: tuple[str, ...] = (".bridge/",)) -> bo
     missing = [e for e in entries if e.strip("/") not in present]
     if not missing:
         return False
-    atomic_write_text(path, text + ("" if not text or text.endswith("\n") else "\n") + "".join(f"{e}\n" for e in missing))
+    atomic_write_text(path, text + ("" if not text or text.endswith("\n") else "\n") + "".join(f"{e}\n" for e in missing), root=repo)
     return True

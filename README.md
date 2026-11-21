@@ -66,10 +66,12 @@ git clone https://github.com/Dakuaisu/agent-bridge.git && cd agent-bridge
 python3.12 -m venv .venv
 .venv/bin/pip install -e .            # no runtime dependencies
 .venv/bin/agent-bridge --version
-ln -s "$PWD/.venv/bin/agent-bridge" ~/.local/bin/agent-bridge   # to run it from any folder
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/.venv/bin/agent-bridge" "$HOME/.local/bin/agent-bridge"
+export PATH="$HOME/.local/bin:$PATH"   # also add this to your shell profile for future sessions
 
 # a first project
-mkdir ~/src/myproject && cd ~/src/myproject && git init
+mkdir -p ~/src/myproject && cd ~/src/myproject && git init
 git config user.name "Your Name" && git config user.email "you@example.com"
 agent-bridge new "A Python CLI that ..."   # the planner interviews you, then asks to approve
 ```

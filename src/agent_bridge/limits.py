@@ -118,7 +118,11 @@ _BILLING = re.compile("|".join(BILLING_PATTERNS), re.IGNORECASE)
 _SESSION = re.compile("|".join(SESSION_LIMIT_PATTERNS), re.IGNORECASE)
 _RATE = re.compile("|".join(RATE_PATTERNS), re.IGNORECASE)
 
-_MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_MONTHS = {
+    name: number
+    for number, month in enumerate("january february march april may june july august september october november december".split(), 1)
+    for name in (month, month[:3])
+}
 _CLOCK_RESET = re.compile(
     r"resets?\s+(?:at\s+|on\s+)?"
     r"(?:(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
@@ -126,8 +130,9 @@ _CLOCK_RESET = re.compile(
     r"\((?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)*)\)",
     re.IGNORECASE,
 )
+_DURATION_PART = r"(\d+)\s*(days?|hours?|minutes?|mins?|seconds?|secs?|[dhms])"
 _IN_DURATION = re.compile(
-    r"(?:free|resets?|retry|again|available)\s+in\s+(?P<dur>(?:\d+\s*(?:d|h|m|s|days?|hours?|minutes?|mins?|seconds?|secs?)\b[\s,]*)+)",
+    rf"(?:free|resets?|retry|again|available)\s+in\s+(?P<dur>{_DURATION_PART}(?:[\s,]*(?:\band\s+)?{_DURATION_PART})*)(?!\w)",
     re.IGNORECASE,
 )
 _RETRY_AFTER = re.compile(r"retry-after:?\s*(\d+)", re.IGNORECASE)
@@ -137,11 +142,7 @@ _UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
 def _duration_seconds(text: str) -> int:
-    total = 0
-    for n, unit in re.findall(r"(\d+)\s*([a-z]+)", text.lower()):
-        key = "m" if unit.startswith("min") else unit[0]
-        total += int(n) * _UNIT_SECONDS[key]
-    return total
+    return sum(int(n) * _UNIT_SECONDS[unit[0]] for n, unit in re.findall(_DURATION_PART, text.lower()))
 
 
 def parse_reset(text: str, now: datetime) -> datetime | None:
@@ -160,9 +161,7 @@ def parse_reset(text: str, now: datetime) -> datetime | None:
         if when is not None:
             return when
     if m := _IN_DURATION.search(text):
-        seconds = _duration_seconds(m.group("dur"))
-        if seconds:
-            return now + timedelta(seconds=seconds)
+        return now + timedelta(seconds=_duration_seconds(m.group("dur")))
     if m := _RETRY_AFTER.search(text):
         return now + timedelta(seconds=int(m.group(1)))
     return None
@@ -190,20 +189,23 @@ def _clock_reset(m: re.Match[str], now: datetime) -> datetime | None:
     hour = int(m.group("h"))
     minute = int(m.group("m") or 0)
     ampm = (m.group("ampm") or "").lower()
-    if ampm == "pm" and hour != 12:
-        hour += 12
-    elif ampm == "am" and hour == 12:
-        hour = 0
+    if ampm:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if ampm == "pm" else 0)
     if hour > 23 or minute > 59:
         return None
     local_now = now.astimezone(tz)
     if m.group("mon"):
-        month = _MONTHS.get(m.group("mon")[:3].lower())
+        month = _MONTHS.get(m.group("mon").lower())
         if month is None:
             return None
-        when = local_now.replace(month=month, day=int(m.group("day")), hour=hour, minute=minute, second=0, microsecond=0)
-        if when < local_now - timedelta(days=1):
-            when = when.replace(year=when.year + 1)
+        try:
+            when = local_now.replace(month=month, day=int(m.group("day")), hour=hour, minute=minute, second=0, microsecond=0)
+            if when < local_now - timedelta(days=1):
+                when = when.replace(year=when.year + 1)
+        except ValueError:
+            return None
         return when.astimezone(now.tzinfo)
     when = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if when <= local_now:

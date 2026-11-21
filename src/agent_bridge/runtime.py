@@ -23,7 +23,8 @@ from agent_bridge.live import foreground_printer
 from agent_bridge.planner import ContractEngine
 from agent_bridge.repo import Repo
 from agent_bridge.report import write_report
-from agent_bridge.statedir import BridgeLock, StateDir, atomic_write_json, read_json
+from agent_bridge.safe_write import open_append, replace
+from agent_bridge.statedir import BridgeLock, StateDir, atomic_write_json, atomic_write_text, read_json
 
 
 class UsageError(Exception):
@@ -158,8 +159,8 @@ def rotate_logs(sd: StateDir, limit: int = LOG_ROTATE_BYTES, keep: int = 3) -> l
         for n in range(keep - 1, 0, -1):
             older = path.with_name(f"{path.name}.{n}")
             if older.exists():
-                os.replace(older, path.with_name(f"{path.name}.{n + 1}"))
-        os.replace(path, path.with_name(f"{path.name}.1"))
+                replace(sd.repo, older, path.with_name(f"{path.name}.{n + 1}"))
+        replace(sd.repo, path, path.with_name(f"{path.name}.1"))
         rotated.append(path.name)
     return rotated
 
@@ -251,12 +252,17 @@ def start_caffeinate(enabled: bool) -> subprocess.Popen[bytes] | None:
     return subprocess.Popen(["caffeinate", "-is", "-w", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run_locked(engine: ContractEngine, argv: list[str], body: Callable[[], int]) -> int:
-    lock = BridgeLock(engine.sd.lock)
-    lock.acquire({"started": iso(engine.now()), "argv": argv})
+def acquire_project_lock(sd: StateDir, argv: list[str]) -> BridgeLock:
+    """Acquire ownership before loading state; use the returned lock as a context manager."""
+    lock = BridgeLock(sd.lock)
+    lock.acquire({"started": iso(RealClock().now()), "argv": argv})
+    return lock
+
+
+def run_owned(engine: ContractEngine, argv: list[str], body: Callable[[], int]) -> int:
+    """Prepare and run the loop while the caller holds the project lock."""
     restore = interrupt_on_signals()
     try:
-        engine.sd.clear_stop()
         rotated = rotate_logs(engine.sd)
         engine.j.launch_marker(argv)
         if rotated:
@@ -265,12 +271,11 @@ def run_locked(engine: ContractEngine, argv: list[str], body: Callable[[], int])
         return body()
     finally:
         restore()
-        lock.release()
 
 
 def spawn_background(repo: Path, argv: list[str], sd: StateDir) -> int:
     sd.ensure()
-    log = sd.console_log.open("a", encoding="utf-8")
+    log = open_append(sd.repo, sd.console_log)
     env = dict(os.environ, AGENT_BRIDGE_BACKGROUND="1")
     proc = subprocess.Popen(
         [sys.executable, "-m", "agent_bridge", *argv],
@@ -305,7 +310,7 @@ def import_legacy(sd: StateDir, cfg: Config, state: State) -> list[str]:
             state.sessions[role] = {"engine": "opencode", "id": sid, "started": now, "closed": False, "adopted": True, "needs_role": role == "supervisor"}
             registry.append({"role": role, "engine": "opencode", "id": sid, "title": "(adopted from the old bridge)", "directory": str(cfg.project.repo), "created": now, "retired": None, "adopted": True})
             notes.append(f"adopted the old {role} session {sid}")
-    atomic_write_json(sd.sessions, registry)
+    atomic_write_json(sd.sessions, registry, root=sd.repo)
     unsent = old / "unsent_reply.md"
     last = old / "builder_last.md"
     has_unsent = unsent.exists() and bool(unsent.read_text().strip())
@@ -323,8 +328,7 @@ def import_legacy(sd: StateDir, cfg: Config, state: State) -> list[str]:
         notes.append("the old bridge's unsent supervisor reply is the next builder message")
     elif has_last:
         report = sd.turns / "legacy-builder-report.md"
-        sd.turns.mkdir(parents=True, exist_ok=True)
-        report.write_text(last.read_text())
+        atomic_write_text(report, last.read_text(), root=sd.repo)
         state.review = {"report": str(report), "exchange": state.exchange, "nudges": [], "notes": ["This report was carried over from the old bridge."]}
         state.phase = "SUPERVISOR_TURN"
         notes.append("the old builder_last.md is the next report for the supervisor to review")

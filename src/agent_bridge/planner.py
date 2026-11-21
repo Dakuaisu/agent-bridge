@@ -6,6 +6,7 @@ owner decisions, the blocked set, SCOPE checks and contract drift.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tomllib
@@ -29,6 +30,7 @@ from agent_bridge.protocol import (
     scope_tokens,
 )
 from agent_bridge.repo import Snapshot
+from agent_bridge.safe_write import unlink
 from agent_bridge.statedir import atomic_write_json, atomic_write_text, read_json
 
 PLAN_RETRIES = 1
@@ -69,7 +71,7 @@ class ContractEngine(Engine):
         return out
 
     def _save_change(self, record: dict[str, Any]) -> None:
-        atomic_write_json(self.sd.plan / "changes" / f"{record['id']}.json", record)
+        atomic_write_json(self.sd.plan / "changes" / f"{record['id']}.json", record, root=self.sd.repo)
 
     def current_phase(self) -> str | None:
         done = {contract.phase_token(d["phase"]) or d["phase"].lower() for d in self.st.phases_done}
@@ -79,9 +81,14 @@ class ContractEngine(Engine):
                 return h.title
         return None
 
-    def _rehash_contract(self) -> None:
+    def _rehash_contract(self, results: list[contract.EditResult]) -> None:
         if self.st.contract is not None:
-            self.st.contract["hashes"] = contract.contract_hashes(self.cfg)
+            hashes = self.st.contract.get("hashes", {})
+            for result in results:
+                name = self.rel(result.path)
+                before = hashlib.sha256(result.before.encode("utf-8")).hexdigest()
+                if name in hashes and hashes[name] == before:
+                    hashes[name] = hashlib.sha256(result.after.encode("utf-8")).hexdigest()
 
     def blocked_map(self) -> dict[str, str]:
         found: dict[str, str] = {}
@@ -224,7 +231,7 @@ class ContractEngine(Engine):
         pl["questions"] = [asdict(q) for q in out.questions]
         pl["interview_for"] = purpose
         text = render_questions(out.questions)
-        atomic_write_text(self.sd.plan / f"questions-{pl['batches']}.md", text + "\n")
+        atomic_write_text(self.sd.plan / f"questions-{pl['batches']}.md", text + "\n", root=self.sd.repo)
         self.st.planning = pl
         auto = pl.get("auto_approve") or (purpose == "decide" and (self.st.replan or {}).get("auto_approve"))
         if auto:
@@ -254,7 +261,7 @@ class ContractEngine(Engine):
     def plan_answer(self, text: str) -> None:
         if self.st.phase == "PAUSED":
             self.st.pause = None
-            self.sd.paused.unlink(missing_ok=True)
+            unlink(self.sd.repo, self.sd.paused)
         pl = self.st.planning or {}
         pl.pop("fix", None)
         answer = text.strip() or "use your recommendations (the owner sent an empty reply)"
@@ -274,7 +281,7 @@ class ContractEngine(Engine):
     def _plan_retry(self, errors: list[str]) -> int | None:
         pl = self.st.planning or {}
         pl["attempts"] = pl.get("attempts", 0) + 1
-        atomic_write_text(self.sd.plan / "errors.md", "\n".join(f"- {e}" for e in errors) + "\n")
+        atomic_write_text(self.sd.plan / "errors.md", "\n".join(f"- {e}" for e in errors) + "\n", root=self.sd.repo)
         if pl["attempts"] > PLAN_RETRIES:
             return self.pause("plan", "the planner's output failed the bridge's checks twice:\n" + "\n".join(errors), resume="PLANNING")
         pl["fix"] = errors
@@ -351,17 +358,17 @@ class ContractEngine(Engine):
         for path, content in files.items():
             if path == cfg.project.decisions.resolve():
                 content = contract.normalize_seeded_ledger(content, status)
-            atomic_write_text(path, content)
+            atomic_write_text(path, content, root=self.cfg.project.repo)
         self.cfg = load_config(cfg.path)
         rules = self.cfg.project.rules[0]
-        atomic_write_text(rules, contract.apply_block(_read(rules), self.cfg))
+        atomic_write_text(rules, contract.apply_block(_read(rules), self.cfg), root=self.cfg.project.repo)
         link = contract.ensure_agents_symlink(self.cfg.project.repo, rules)
         if link not in ("ok", "created"):
             warnings.append(link)
         contract.ensure_gitignore(self.cfg.project.repo, (".bridge/", ".omo/") if self.cfg.uses_opencode() else (".bridge/",))
         pl.update(stage="review", summary=out.summary, kickoff=out.kickoff, warnings=warnings, files=[self.rel(p) for p in files])
         self.st.planning = pl
-        atomic_write_text(self.sd.plan / "plan.md", self.plan_summary())
+        atomic_write_text(self.sd.plan / "plan.md", self.plan_summary(), root=self.sd.repo)
         self.save()
         self.j.event("plan_written", files=pl["files"], warnings=warnings)
 
@@ -393,7 +400,7 @@ class ContractEngine(Engine):
             for dec in contract.seeded_decisions(text):
                 block = re.search(rf"^##\s+{dec}\b.*?(?=^##\s|\Z)", text, re.MULTILINE | re.DOTALL)
                 if block and re.search(r"^-\s*Status:\s*PROPOSED\s*$", block.group(0), re.MULTILINE):
-                    contract.set_decision_status(decisions, dec, f"APPROVED by the owner {when[:10]}")
+                    contract.set_decision_status(decisions, dec, f"APPROVED by the owner {when[:10]}", root=self.sd.repo)
         hashes = contract.contract_hashes(cfg)
         listing = "\n".join(f"- {p}: sha256 {h}" for p, h in hashes.items())
         if adopt:
@@ -403,7 +410,7 @@ class ContractEngine(Engine):
         else:
             title, by, status = "Plan approved by the owner", "owner", "OWNER DECISION (agent-bridge approve)"
         if decisions.exists() or not adopt:
-            dec, _ = contract.append_decision(decisions, title=title, decided_by=by, status=status, body=f"Recorded by agent-bridge at {when}.\n\n{listing}")
+            dec, _ = contract.append_decision(decisions, title=title, decided_by=by, status=status, body=f"Recorded by agent-bridge at {when}.\n\n{listing}", root=self.sd.repo)
             notes.append(f"recorded {dec} in {self.rel(decisions)}")
         self.st.contract = {"approved_at": when, "by": by, "hashes": hashes, "auto_approve": auto, "drift": [], "outside_drift": []}
         if not adopt:
@@ -439,6 +446,7 @@ class ContractEngine(Engine):
             evidence = f"\n\nEvidence given by the owner: {reason.strip()}" if reason.strip() else ""
             dec, _ = contract.append_decision(
                 self.cfg.project.decisions,
+                root=self.sd.repo,
                 title=f"{title} complete before agent-bridge",
                 decided_by="owner",
                 status="OWNER DECISION (agent-bridge approve --done)",
@@ -461,6 +469,7 @@ class ContractEngine(Engine):
         why = f"{reason}\n\n" if reason else ""
         dec, _ = contract.append_decision(
             self.cfg.project.decisions,
+            root=self.sd.repo,
             title=title,
             decided_by="owner",
             status=f"OWNER DECISION ({via})",
@@ -475,8 +484,35 @@ class ContractEngine(Engine):
         fixed = {k: record.get(k) for k in ("id", "title", "reason", "edits", "dec", "diff", "affects", "weakens", "open_item")}
         return {"record": fixed, "diff": _read(self.cfg.project.repo / record["diff"]) if record.get("diff") else ""}
 
+    def _valid_change_copy(self, trusted: Any, pc: str) -> bool:
+        if not isinstance(trusted, dict) or set(trusted) != {"record", "diff", "before"}:
+            return False
+        record, before = trusted["record"], trusted["before"]
+        if not isinstance(record, dict) or set(record) != {"id", "title", "reason", "edits", "dec", "diff", "affects", "weakens", "open_item"}:
+            return False
+        if record["id"] != pc or record["diff"] != f".bridge/plan/changes/{pc}.diff":
+            return False
+        if not all(isinstance(record[k], str) for k in ("title", "reason", "dec")) or not isinstance(trusted["diff"], str):
+            return False
+        if not isinstance(record["weakens"], bool) or not isinstance(record["affects"], list) or not all(isinstance(x, str) for x in record["affects"]):
+            return False
+        if record["open_item"] is not None and not isinstance(record["open_item"], str):
+            return False
+        edits = record["edits"]
+        if not isinstance(edits, list) or not edits:
+            return False
+        allowed = {p.resolve() for p in self.cfg.planning_docs()}
+        for edit in edits:
+            if not isinstance(edit, dict) or set(edit) != {"path", "find", "replace"} or not all(isinstance(v, str) for v in edit.values()):
+                return False
+            if not edit["find"] or (self.cfg.project.repo / edit["path"]).resolve() not in allowed:
+                return False
+        contract_paths = {p.resolve() for p in self.cfg.contract_files()}
+        expected = {self.rel((self.cfg.project.repo / e["path"]).resolve()) for e in edits if (self.cfg.project.repo / e["path"]).resolve() in contract_paths}
+        return isinstance(before, dict) and set(before) == expected and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in before.values())
+
     def waiting_changes(self) -> list[dict[str, Any]]:
-        return [c for c in self.changes() if c.get("status") == "awaiting"]
+        return [c for c in self.changes() if c.get("status") == "awaiting" and isinstance(c.get("id"), str) and re.fullmatch(r"PC-\d+", c["id"])]
 
     def approve_changes(self, ids: list[str], *, reject: bool = False, reason: str = "") -> list[str]:
         waiting = {c["id"]: c for c in self.waiting_changes()}
@@ -488,8 +524,23 @@ class ContractEngine(Engine):
                 messages.append(f"{pc}: not a plan change waiting for the owner")
                 continue
             trusted_path = self.sd.trusted_changes / f"{pc}.json"
-            trusted = read_json(trusted_path, default=None)
-            if isinstance(trusted, dict) and trusted != self._change_copy(record):
+            try:
+                trusted = read_json(trusted_path, default=None)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                trusted = None
+            try:
+                valid = self._valid_change_copy(trusted, pc)
+            except (OSError, ValueError):
+                valid = False
+            if not valid:
+                messages.append(f"{pc}: protected proposal is missing or invalid; not settled. Ask for a new re-plan")
+                continue
+            display = {k: record.get(k) for k in trusted["record"]}
+            try:
+                diff = (self.cfg.project.repo / trusted["record"]["diff"]).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                diff = None
+            if {"record": display, "diff": diff} != {"record": trusted["record"], "diff": trusted["diff"]}:
                 self.j.review(
                     f"PLAN CHANGE {pc} ALTERED ON DISK",
                     f".bridge/plan/changes/{pc}.json or its diff no longer match what the planner proposed; "
@@ -502,7 +553,7 @@ class ContractEngine(Engine):
             when = iso(self.now())
             if reject:
                 record.update(status="rejected", settled=when, reason_rejected=reason)
-                contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"REJECTED by the owner: {reason or 'no reason given'}")
+                contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"REJECTED by the owner: {reason or 'no reason given'}", root=self.sd.repo)
                 self.st.supervisor_notes.append(f'The owner rejected {pc} ({record["title"]}): "{reason}". The plan is unchanged.')
                 messages.append(f"{pc}: rejected")
             else:
@@ -513,18 +564,21 @@ class ContractEngine(Engine):
                 except contract.EditError as e:
                     messages.append(f"{pc}: cannot apply any more ({e}); reject it, or ask for a new re-plan")
                     continue
-                contract.write_results(results)
-                self._rehash_contract()
+                if any(hashlib.sha256(r.before.encode("utf-8")).hexdigest() != trusted["before"][self.rel(r.path)] for r in results if self.rel(r.path) in trusted["before"]):
+                    messages.append(f"{pc}: a contract file changed since the proposal; not applied. Reject it, or ask for a new re-plan")
+                    continue
+                contract.write_results(results, root=self.sd.repo)
+                self._rehash_contract(results)
                 record.update(status="approved", settled=when)
-                contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"APPROVED by the owner {when[:10]}")
+                contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"APPROVED by the owner {when[:10]}", root=self.sd.repo)
                 self.st.planner_queue.append(f"The owner approved plan change {pc} {record['title']} ({record['dec']}; diff {record['diff']}). Re-read the changed parts.")
                 self.st.supervisor_notes.append(f"The owner approved {pc} ({record['title']}); it is now part of the contract.")
                 messages.append(f"{pc}: approved and applied")
             if record.get("open_item"):
-                contract.set_open_status(self.cfg.project.open_items, record["open_item"], f"RESOLVED ({record['status']} by the owner {when[:10]})")
+                contract.set_open_status(self.cfg.project.open_items, record["open_item"], f"RESOLVED ({record['status']} by the owner {when[:10]})", root=self.sd.repo)
             self.st.blocked.get("changes", {}).pop(pc, None)
             self._save_change(record)
-            trusted_path.unlink(missing_ok=True)
+            unlink(self.sd.control, trusted_path)
             self.j.review(f"PLAN CHANGE {pc} {record['status'].upper()} by the owner", reason)
         self.save()
         return messages
@@ -585,6 +639,7 @@ class ContractEngine(Engine):
         if count > cap:
             item, _ = contract.append_open_item(
                 self.cfg.project.open_items,
+                root=self.sd.repo,
                 title=f"{display_token(token)}: re-plan cap reached",
                 status="OWNER-BLOCKED",
                 body=(
@@ -671,6 +726,7 @@ class ContractEngine(Engine):
                 return self._interview(out, dict(st.planning or {}), purpose="decide")
             item, _ = contract.append_open_item(
                 self.cfg.project.open_items,
+                root=self.sd.repo,
                 title=f"The planner needs the owner to re-plan {rp.get('phase')}",
                 status="OWNER-BLOCKED",
                 body=f"Re-plan request: {rp.get('problem')}\n\nThe planner's questions:\n{render_questions(out.questions)}",
@@ -755,7 +811,7 @@ class ContractEngine(Engine):
         source = rp.get("source")
         pc = f"PC-{len(list((self.sd.plan / 'changes').glob('PC-*.json'))) + 1:03d}"
         diff_path = self.sd.plan / "changes" / f"{pc}.diff"
-        atomic_write_text(diff_path, contract.unified_diff(cfg, results))
+        atomic_write_text(diff_path, contract.unified_diff(cfg, results), root=self.sd.repo)
         diff_rel = f".bridge/plan/changes/{pc}.diff"
         assessment = contract.assess(cfg, out.edits, out.material)
         affects = sorted(out.affects | assessment.affects)
@@ -782,7 +838,7 @@ class ContractEngine(Engine):
         )
         why_wait = f"\n\nWhy it waits for the owner: {'; '.join(assessment.reasons)}" if outcome == "awaiting" and assessment.reasons else ""
         body = f"Reason: {out.reason}\n\n{out.ledger}".strip() + why_wait
-        dec, line = contract.append_decision(cfg.project.decisions, title=f"{pc} {out.title}", decided_by=decided_by, status=status, change=f"{pc} ({diff_rel})", body=body)
+        dec, line = contract.append_decision(cfg.project.decisions, title=f"{pc} {out.title}", decided_by=decided_by, status=status, change=f"{pc} ({diff_rel})", body=body, root=self.sd.repo)
         record: dict[str, Any] = {
             "id": pc,
             "title": out.title,
@@ -806,6 +862,7 @@ class ContractEngine(Engine):
         if outcome == "awaiting":
             item, _ = contract.append_open_item(
                 cfg.project.open_items,
+                root=self.sd.repo,
                 title=f"{pc} {out.title} waits for the owner",
                 status="OWNER-BLOCKED",
                 body=(
@@ -819,14 +876,17 @@ class ContractEngine(Engine):
             record["open_item"] = item
             st.blocked.setdefault("changes", {})[pc] = affects
         else:
-            contract.write_results(results)
-            self._rehash_contract()
+            contract.write_results(results, root=self.sd.repo)
+            self._rehash_contract(results)
             record["applied_at"] = iso(self.now())
             if source != "owner":
                 st.planner_queue.append(f"The plan changed: {pc} {out.title} ({dec}; diff {diff_rel}). Re-read the changed parts: {shown}.")
         self._save_change(record)
         if outcome == "awaiting":
-            atomic_write_json(self.sd.trusted_changes / f"{pc}.json", self._change_copy(record))
+            protected = self._change_copy(record)
+            paths = {p.resolve() for p in cfg.contract_files()}
+            protected["before"] = {self.rel(r.path): hashlib.sha256(r.before.encode("utf-8")).hexdigest() for r in results if r.path.resolve() in paths}
+            atomic_write_json(self.sd.trusted_changes / f"{pc}.json", protected, root=self.sd.control)
         self.j.review(f"PLAN CHANGE {pc} ({outcome}): {out.title}", f"{status}; affects {shown}; {dec}; diff {diff_rel}")
         if outcome == "awaiting":
             self.notify("needs_you", f"{pc} waits for your approval", out.title)
@@ -908,7 +968,7 @@ class ContractEngine(Engine):
 
     def scope_refused(self, out: SupervisorOutput) -> int:
         held = self.sd.plan / f"held-reply-{self.st.exchange:04d}.md"
-        atomic_write_text(held, out.raw)
+        atomic_write_text(held, out.raw, root=self.sd.repo)
         return self.pause(
             "scope",
             f"the supervisor directed work into blocked items twice ({', '.join(display_token(t) for t in getattr(self, '_scope_hit', []))}); "
@@ -939,6 +999,7 @@ class ContractEngine(Engine):
             return
         dec, _ = contract.append_decision(
             self.cfg.project.decisions,
+            root=self.sd.repo,
             title=f"{phase} complete",
             decided_by=f"supervisor (verified at exchange {self.st.exchange})",
             status="VERIFIED (phase boundary)",

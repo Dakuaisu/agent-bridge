@@ -6,6 +6,7 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from agent_bridge.safe_write import atomic_write
 from typing import Callable, Union
 
 from agent_bridge.backends.base import (
@@ -114,10 +115,17 @@ class FakeBackend(Backend):
             raise step
         if isinstance(step, str):
             step = FakeStep(text=step)
-        for rel, content in step.files.items():
-            path = self.repo / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+        repo = self.repo.resolve()
+        files: list[tuple[Path, str]] = []
+        for name, content in step.files.items():
+            rel = Path(name)
+            path = repo / rel
+            resolved = path.resolve()
+            if rel.is_absolute() or ".." in rel.parts or not resolved.is_relative_to(repo) or path == repo:
+                raise ValueError(f"fake step file must be relative to and inside its repo: {name!r}")
+            files.append((path, content))
+        for path, content in files:
+            atomic_write(repo, path, content)
         if step.commit:
             subprocess.run(["git", "add", "-A"], cwd=self.repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-q", "-m", step.commit], cwd=self.repo, check=True, capture_output=True)
@@ -128,8 +136,7 @@ class FakeBackend(Backend):
         for event in step.events:
             on_event(event)
         if raw_path is not None:
-            raw_path.parent.mkdir(parents=True, exist_ok=True)
-            raw_path.write_text(json.dumps({"fake": True, "text": step.text}) + "\n")
+            atomic_write(repo, raw_path, json.dumps({"fake": True, "text": step.text}) + "\n")
         if step.error is not None:
             raise step.error
         if cancel.is_set():

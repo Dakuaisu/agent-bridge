@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bridge.backends.base import ToolCall
 from agent_bridge.backends.fake import FakeStep
 from agent_bridge.clock import FakeClock
 from agent_bridge.engine import State
@@ -12,13 +13,13 @@ from agent_bridge.planner import ContractEngine, PlanError
 from agent_bridge.statedir import StateDir
 
 from fixtures import DECISIONS, OPEN, PRD, QUESTIONS, RULES, change, plan_text
-from harness import DONE, make_engine, ok, review_log
+from harness import DONE, events, make_engine, ok, review_log
 
 BR = ".bridge"
 
 
 def state(repo: Path) -> State:
-    return State.load(repo / BR / "state.json")
+    return State.load(StateDir(repo).state)
 
 
 def engine(repo: Path, clock: FakeClock, **kw) -> ContractEngine:
@@ -37,6 +38,32 @@ def adopt(repo: Path, clock: FakeClock, *, toml: str = "", **kw) -> ContractEngi
 
 
 # -- new: interview, drafting, approval
+
+
+def test_background_codegraph_change_is_reported_without_a_write_tool_warning(repo: Path, clock: FakeClock) -> None:
+    step = FakeStep(text=QUESTIONS, action=(repo / ".codegraph").touch)
+    eng = engine(repo, clock, planner=[step], builder=[], supervisor=[])
+    eng.plan_new("A tiny CLI.", auto_approve=False)
+
+    assert eng.run() == 3
+
+    notice, = events(repo, "review")
+    assert notice["title"] == "REPO CHANGED DURING PLANNER TURN (session fake-planner-1, exchange 0)"
+    assert ".codegraph" in notice["body"].splitlines()
+    assert notice["title"] in review_log(repo)
+
+
+def test_planner_write_tool_warning_does_not_require_a_repo_change(repo: Path, clock: FakeClock) -> None:
+    step = FakeStep(text=QUESTIONS, tool_calls=[ToolCall("Write", "docs/notes.md", ok=False)])
+    eng = engine(repo, clock, planner=[step], builder=[], supervisor=[])
+    eng.plan_new("A tiny CLI.", auto_approve=False)
+
+    assert eng.run() == 3
+
+    warning, = events(repo, "review")
+    assert warning["title"] == "PLANNER USED WRITE TOOLS (session fake-planner-1, exchange 0)"
+    assert warning["body"] == "Write: docs/notes.md"
+    assert warning["title"] in review_log(repo)
 
 
 def test_new_interview_answers_draft_approve_and_kickoff(repo: Path, clock: FakeClock) -> None:

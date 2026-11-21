@@ -23,6 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from agent_bridge.safe_write import open_append, unlink
+from agent_bridge.statedir import atomic_write_json
+
 from agent_bridge.backends.base import (
     READ_ONLY_BY_INSTRUCTION,
     AuthFailed,
@@ -43,7 +46,7 @@ from agent_bridge.backends.base import (
     Unsupported,
 )
 from agent_bridge.backends.claude_code import child_env
-from agent_bridge.backends.proc import MonitorStop, run_streaming
+from agent_bridge.backends.proc import MonitorStop, end_child, run_streaming
 from agent_bridge.config import RoleConfig
 from agent_bridge.limits import classify, parse_reset
 
@@ -207,37 +210,50 @@ class OpencodeServer:
         return self.serve_log.parent / "serve-env.json"
 
     def env_digest(self) -> str:
-        return hashlib.sha256(json.dumps(sorted(self.extra.items())).encode()).hexdigest()
+        effective = [(key, self.env[key]) for key in sorted(self.extra) if key in self.env]
+        return hashlib.sha256(json.dumps(effective).encode()).hexdigest()
 
     def ensure(self) -> int | None:
         """Start `opencode serve` if nothing is listening; returns the pid it started, if any."""
         if self.is_up():
             self.check_identity()
             return None
-        try:
-            self.env_record.write_text(json.dumps({"port": self.port, "env": self.env_digest(), "keys": sorted(self.extra)}) + "\n")
-        except OSError:
-            pass
-        self.serve_log.parent.mkdir(parents=True, exist_ok=True)
-        with self.serve_log.open("a", encoding="utf-8") as log:
+        with open_append(self.repo, self.serve_log) as log:
             log.write(f"\n=== agent-bridge started opencode serve on port {self.port} at {datetime.now().astimezone().isoformat(timespec='seconds')} ===\n")
-        log = self.serve_log.open("a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port)],
-            cwd=self.repo,
-            env=self.env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        log.close()
-        for _ in range(60):
-            if self.is_up() and self.health() is not None:
-                self.check_identity()
-                return proc.pid
-            time.sleep(0.5)
-        raise TransientError(f"opencode serve did not come up on port {self.port}; see {self.serve_log}")
+            log.flush()
+            try:
+                unlink(self.repo, self.env_record)
+                proc = subprocess.Popen(
+                    [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port)],
+                    cwd=self.repo,
+                    env=self.env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    text=True,
+                )
+            except OSError as exc:
+                raise TransientError(f"could not start opencode serve: {exc}; see {self.serve_log}") from exc
+        try:
+            for _ in range(60):
+                if (code := proc.poll()) is not None:
+                    raise TransientError(f"opencode serve exited {code} during startup; see {self.serve_log}")
+                if self.is_up() and self.health() is not None:
+                    self.check_identity()
+                    if proc.poll() is None:
+                        record = {"port": self.port, "env": self.env_digest(), "keys": sorted(self.extra.keys() & self.env.keys())}
+                        try:
+                            atomic_write_json(self.env_record, record, root=self.repo)
+                        except OSError:
+                            pass  # The record is advisory; the server is already healthy.
+                        return proc.pid
+                    continue
+                time.sleep(0.5)
+            raise TransientError(f"opencode serve did not come up on port {self.port}; see {self.serve_log}")
+        except BaseException as error:
+            end_child(proc, error=error)
+            raise
 
 
 class OpencodeBackend(Backend):
@@ -296,7 +312,9 @@ class OpencodeBackend(Backend):
                 record = json.loads(self.server.env_record.read_text())
             except (OSError, ValueError):
                 record = None
-            if record is None and self.server.extra:
+            if not isinstance(record, dict) or record.get("port") != self.server.port:
+                record = None
+            if record is None and self.server.extra.keys() & self.server.env.keys():
                 warnings.append(
                     f"the opencode server on port {self.server.port} was not started by agent-bridge, so it may lack the "
                     "env_file's variables; stop it and let `run` start it"
@@ -383,7 +401,7 @@ class OpencodeBackend(Backend):
         parser = _EventParser(on_event)
         started_ms = int(time.time() * 1000)
         serve_offset = self.server.serve_log.stat().st_size if self.server.serve_log.exists() else 0
-        raw = raw_path.open("a", encoding="utf-8") if raw_path else None
+        raw = open_append(self.repo, raw_path) if raw_path else None
 
         def on_line(line: str) -> None:
             if raw:
@@ -559,7 +577,12 @@ class _EventParser:
             cache = tokens.get("cache") or {}
             if tokens:
                 self.context_tokens = int(tokens.get("input") or 0) + int(cache.get("read") or 0) + int(cache.get("write") or 0)
-                for key, value in (("input_tokens", tokens.get("input")), ("output_tokens", tokens.get("output")), ("cache_read_input_tokens", cache.get("read"))):
+                for key, value in (
+                    ("input_tokens", tokens.get("input")),
+                    ("output_tokens", tokens.get("output")),
+                    ("cache_read_input_tokens", cache.get("read")),
+                    ("cache_creation_input_tokens", cache.get("write")),
+                ):
                     if value:
                         self.usage[key] = self.usage.get(key, 0) + int(value)
             if isinstance(part.get("cost"), (int, float)):

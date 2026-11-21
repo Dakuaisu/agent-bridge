@@ -10,7 +10,7 @@ from typing import Iterable
 
 from agent_bridge.tui import theme as T
 from agent_bridge.tui.canvas import Canvas
-from agent_bridge.tui.model import STATUS_LABEL, Line, ProjectRow, RoleView, Snapshot, next_step, short_model
+from agent_bridge.tui.model import STATUS_LABEL, Line, ProjectRow, RoleView, Snapshot, next_step, planning_action, short_model
 from agent_bridge.tui.text import ago, clip, clock, one_line, pad, tilde, tokens, width, wrap
 from agent_bridge.tui.theme import Style
 
@@ -371,13 +371,15 @@ def stream(cv: Canvas, y: int, x: int, h: int, w: int, snap: Snapshot, view: Vie
 # ----------------------------------------------------------------- side cards
 
 
-def owner_card(cv: Canvas, y: int, x: int, h: int, w: int, snap: Snapshot) -> None:
-    cv.panel(y, x, h, w, Style(238), T.PANEL_BG, title=" OWNER ", title_style=Style(T.ROLE["owner"], bold=True))
+def owner_rows(snap: Snapshot) -> list[list[Part]]:
     todo = snap.todo
     rows: list[list[Part]] = []
     n_dec, n_blk = len(todo.get("decisions", [])), len(todo.get("blocked", []))
     waiting = snap.waiting_changes
     asked = (snap.state.review or {}).get("decisions") or []
+    action = planning_action(snap)
+    if action:
+        rows.append([("? ", T.WARN.b()), (action.summary, T.WARN)])
     if waiting:
         rows.append([("Δ ", T.WARN.b()), (f"{len(waiting)} plan change{'s' * (len(waiting) != 1)} waiting ", T.WARN), (" ".join(c.get("id", "") for c in waiting), T.DIM)])
     if asked:
@@ -388,14 +390,27 @@ def owner_card(cv: Canvas, y: int, x: int, h: int, w: int, snap: Snapshot) -> No
         rows.append([("▲ ", T.WARN), (f"{n_blk} OWNER-BLOCKED item{'s' * (n_blk != 1)}", T.TEXT)])
     if snap.drift:
         rows.append([("≠ ", T.ERR), ("contract changed: " + ", ".join(snap.drift), T.ERR)])
+    return rows
+
+
+def owner_card(cv: Canvas, y: int, x: int, h: int, w: int, snap: Snapshot) -> None:
+    cv.panel(y, x, h, w, Style(238), T.PANEL_BG, title=" OWNER ", title_style=Style(T.ROLE["owner"], bold=True))
+    rows = owner_rows(snap)
     if not rows:
         rows.append([("✓ ", T.OK), ("nothing waits for you", T.DIM)])
-    for i, row in enumerate(rows[: h - 3]):
+    room = max(0, h - 3)
+    if room and len(rows) > room:
+        rows = rows[: room - 1] + [[(f"… {len(rows) - room + 1} more", T.FAINT)]]
+    for i, row in enumerate(rows[:room]):
         parts(cv, y + 1 + i, x + 2, row, x + w - 2)
-    keys = [("o", "to-do"), ("a", "approve")] if waiting or snap.drift else [("o", "to-do"), ("d", "decide")]
+    action = planning_action(snap)
+    keys = list(action.keys) if action else []
+    keys.append(("o", "to-do"))
+    if not any(key == "a" for key, _ in keys):
+        keys.append(("a", "approve") if snap.waiting_changes or snap.drift else ("d", "decide"))
     out: list[Part] = []
     for k, label in keys:
-        out += [(f" {k} ", Style(87, 237, bold=True)), (f" {label}   ", T.FAINT)]
+        out += [(f" {k} ", Style(87, 237, bold=True)), (f"{label} ", T.FAINT)]
     parts(cv, y + h - 2, x + 2, out, x + w - 2)
 
 
@@ -477,7 +492,7 @@ def dashboard(cv: Canvas, snap: Snapshot, view: View, focused: str = "stream") -
     stream(cv, y, 1, main_h, stream_w, snap, view, focused == "stream")
     if side_w:
         sx = 1 + stream_w + 1
-        owner_h = 7
+        owner_h = min(max(7, len(owner_rows(snap)) + 3), max(7, main_h - 3))
         phase_h = max(4, min(len(snap.phases) + 2, 9)) if snap.phases else 4
         alerts_h = main_h - owner_h - phase_h
         if alerts_h < 4:
