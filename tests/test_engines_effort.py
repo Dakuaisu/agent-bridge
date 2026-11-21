@@ -49,7 +49,8 @@ def test_rewrite_combined_effort_overrides_model_default(tmp_path: Path) -> None
 
 
 @pytest.fixture
-def engines_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def engines_config(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tmp_path = repo
     path = tmp_path / "bridge.toml"
     path.write_text(
         'version = 1\n[planner]\nvariant = "low" # owner choice\n'
@@ -62,7 +63,7 @@ def engines_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def engines(path: Path, *args: str) -> int:
-    return cli.main(["engines", "--config", str(path), *args])
+    return cli.main(["engines", "--repo", str(path.parent), "--config", str(path), *args])
 
 
 def test_cli_effort_only_reapproves_without_closing_sessions(
