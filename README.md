@@ -1,7 +1,11 @@
 # agent-bridge
 
-A planner, a read-only supervisor and a builder agent work on one git repo, unattended, with an
-honest audit trail.
+In a smoke test, the builder reported Phase 1 complete. The supervisor checked Git:
+there wasn't a single commit.
+
+agent-bridge separates writing code from reviewing it. You approve the plan, the builder
+does the work, and the supervisor checks the repo before giving the next instruction.
+When you come back, `agent-bridge review` shows which decisions need you.
 
 [![CI](https://github.com/Dakuaisu/agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Dakuaisu/agent-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -11,14 +15,6 @@ honest audit trail.
 ![The agent-bridge dashboard: panels for the planner, supervisor and builder, the live stream, the owner's to-do, the phases and the alerts](docs/dashboard.png)
 
 *The terminal UI's dashboard, rendered by `scripts/tui_preview.py` from its sample project.*
-
-## Why
-
-Coding agents report "done" on work that isn't. agent-bridge puts a read-only supervisor between
-the builder's report and its next instruction, and the supervisor checks each claim against the
-repo first. In a smoke test it answered: "Builder's report is false. Claims Phase 1 is complete …
-but the repository has no commits". Decisions taken without you are recorded in a decision
-ledger, and `agent-bridge review` lists them for you.
 
 ## How it works
 
