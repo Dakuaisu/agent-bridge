@@ -358,6 +358,25 @@ def test_cost_cap_requires_finite_value(tmp_path, cap) -> None:
         load_config(cfg)
 
 
+@pytest.mark.parametrize("outcome", ["exit", "phase", "success"])
+def test_smoke_exit_and_phase_checks_use_only_a_stub(tmp_path, outcome) -> None:
+    stub = tmp_path / "bridge-stub"
+    stub.write_text(f"#!{sys.executable}\n"
+                    "import json, os, sys\nfrom pathlib import Path\n"
+                    "action, *args = sys.argv[1:]\n"
+                    "path = Path(args[args.index('--repo') + 1]) / 'fixture-phase'\n"
+                    "if action == 'status': print(json.dumps({'phase': path.read_text()})); sys.exit(0)\n"
+                    f"path.write_text({{'new': {'IDLE' if outcome == 'phase' else 'INTERVIEW'!r}, 'say': 'PLAN_REVIEW', 'approve': 'COMPLETE'}}[action])\n"
+                    f"sys.exit({{'new': {2 if outcome == 'exit' else 3}, 'say': 3, 'approve': 0}}[action])\n")
+    stub.chmod(0o700)
+    env = dict(os.environ, HOME=str(tmp_path), TMPDIR=str(tmp_path), AGENT_BRIDGE_SMOKE_BIN=str(stub), AGENT_BRIDGE_SMOKE_PYTHON=sys.executable)
+    project = Path(__file__).resolve().parents[1]
+    result = subprocess.run(["/bin/bash", "scripts/smoke.sh", "opencode"], cwd=project, env=env, capture_output=True, text=True)
+    assert "XDG_STATE_HOME=" in result.stdout
+    if outcome == "success":
+        assert result.returncode == 0
+    else:
+        assert result.returncode == 1 and f"expected {outcome}" in result.stderr
 
 
 def test_weakening_checks_actual_changed_lines_and_successive_versions(repo, clock) -> None:
