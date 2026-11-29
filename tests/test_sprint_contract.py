@@ -85,6 +85,22 @@ def test_decide_auto_approve_stops_after_two_automatic_answers(repo, clock) -> N
     assert "DECIDE AUTOMATIC INTERVIEW LIMIT" in review_log(repo)
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_builder_contract_audit_compares_and_saves_pre_turn_bytes(repo, clock, committed) -> None:
+    eng = adopt(repo, clock, builder=[], supervisor=[])
+    path = eng.cfg.project.prd
+    original = (PRD + "\nOwner's working-tree note.\n").replace("\n", "\r\n").encode()
+    path.write_bytes(original)
+    eng.before_builder_turn()
+    path.write_text(PRD.replace("- No GUI.", "- No GUI or web screens."))
+    notes = eng.after_builder_audit(Snapshot("before"), Snapshot("after" if committed else "before"))
+    assert len(notes) == 1 and "+- No GUI or web screens." in notes[0]
+    assert "-Owner's working-tree note." in notes[0]
+    backup_line = next(line for line in notes[0].splitlines() if line.startswith("`cp "))
+    _, backup, dest = shlex.split(backup_line.strip("`"))
+    copy = next(p for p in (eng.sd.control / "contract-before").iterdir() if str(p) == backup)
+    assert copy.read_bytes() == original and dest == str(path)
+    assert "Pre-turn restore" in review_log(repo)
 
 
 def test_missing_proposal_display_keeps_id_and_owner_can_reject(repo, clock) -> None:

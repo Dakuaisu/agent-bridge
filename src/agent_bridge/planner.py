@@ -6,9 +6,11 @@ owner decisions, the blocked set, SCOPE checks and contract drift.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
+import shlex
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -65,7 +67,7 @@ def _read(path: Path) -> str:
 
 
 class ContractEngine(Engine):
-    _contract_before: dict[str, str | None] | None = None
+    _contract_before: dict[Path, bytes | None] | None = None
 
     # ------------------------------------------------------------------ helpers
 
@@ -1087,21 +1089,50 @@ class ContractEngine(Engine):
         )
 
     def before_builder_turn(self) -> None:
-        self._contract_before = contract.contract_hashes(self.cfg) if self.st.contract else None
+        self._contract_before = self._contract_contents() if self.st.contract else None
+
+    def _contract_contents(self) -> dict[Path, bytes | None]:
+        contents: dict[Path, bytes | None] = {}
+        for path in self.cfg.contract_files():
+            if path.is_relative_to(self.sd.repo):
+                try:
+                    contents[path] = read_file(self.sd.repo, path)
+                except OSError:
+                    contents[path] = None
+        return contents
 
     def after_builder_audit(self, before: Snapshot, after: Snapshot) -> list[str]:
         if not self.st.contract or self._contract_before is None:
             return []
-        now = contract.contract_hashes(self.cfg)
-        changed = sorted(p for p, h in now.items() if self._contract_before.get(p) != h)
-        if not changed:
+        contents = self._contract_contents()
+        paths = sorted(p for p in contents if self._contract_before.get(p) != contents[p])
+        if not paths:
             return []
-        diff = self.repo.out("diff", "--", *changed)[:3000]
+        changed = [self.rel(p) for p in paths]
+        diffs: list[str] = []
+        hints: list[str] = []
+        for path, name in zip(paths, changed):
+            old, new = self._contract_before.get(path), contents[path]
+            old_text, new_text = [(b or b"").decode("utf-8", errors="replace").splitlines(keepends=True) for b in (old, new)]
+            preview = "".join(difflib.unified_diff(old_text, new_text, fromfile=f"before/{name}", tofile=f"after/{name}"))
+            diffs.append(preview or f"{name}: bytes or file availability changed\n")
+            if old is None:
+                hints.append(f"{name}: no readable pre-turn copy; ask the owner before removing or replacing it.")
+                continue
+            saved = self.sd.control / "contract-before" / hashlib.sha256(old).hexdigest()
+            if not saved.exists():
+                atomic_write(self.sd.control, saved, old)
+            if path.resolve() != path:
+                hints.append(f"{name}: the path now resolves elsewhere; inspect it before restoring from {saved}.")
+            else:
+                hints.append(f"`cp {shlex.quote(str(saved))} {shlex.quote(str(path))}`")
+        diff = "".join(diffs)[:3000]
+        restore = "\n".join(hints)
         self.st.contract["drift"] = sorted(set(self.st.contract.get("drift", [])) | set(changed))
-        self.j.review(f"CONTRACT CHANGED BY THE BUILDER at exchange {self.st.exchange}", f"{', '.join(changed)}\n{diff}")
+        self.j.review(f"CONTRACT CHANGED BY THE BUILDER at exchange {self.st.exchange}", f"{', '.join(changed)}\n{diff}\nPre-turn restore:\n{restore}")
         return [
             f"The builder changed {', '.join(changed)} during its turn. The contract changes only through the planner; have the "
-            f"builder restore the approved version (git checkout -- <file>) unless the owner decided otherwise.\n{diff}"
+            f"builder restore the pre-turn version unless the owner decided otherwise.\n{restore}\n{diff}"
         ]
 
     def on_phase_complete(self, phase: str) -> None:
