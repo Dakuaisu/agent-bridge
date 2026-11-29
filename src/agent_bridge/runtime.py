@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from agent_bridge import contract, sandbox
+from agent_bridge import contract, registry, sandbox
 from agent_bridge.backends.base import Backend, BackendError, Unsupported
 from agent_bridge.backends.claude_code import ClaudeCodeBackend
 from agent_bridge.backends.opencode import OpencodeBackend, version_warning
@@ -201,6 +201,11 @@ def preflight(engine: ContractEngine, roles: tuple[str, ...] = ROLES) -> tuple[l
     warnings: list[str] = []
     if problem := contract.owner_settings_problem(engine.cfg, engine.st.contract):
         return [problem], warnings
+    if engine.cfg.uses_opencode() and engine.cfg.opencode.port is not None:
+        try:
+            registry.claim_opencode_port(engine.cfg.project.repo, [engine.cfg.opencode.port], lambda _: True)
+        except (OSError, ValueError) as e:
+            return [f"opencode port {engine.cfg.opencode.port}: {e}"], warnings
     for role in roles:
         backend = engine.backends[role]
         try:

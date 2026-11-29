@@ -152,6 +152,15 @@ def test_edit_distinguishes_missing_replace_from_explicit_empty(body, valid) -> 
         assert out.edits[0].replace == ""
 
 
+def test_idle_projects_get_distinct_ports_without_probing_real_ports(repo, tmp_path, fakes, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "_port_available", lambda _: True)
+    other = tmp_path / "other"
+    assert cli.pick_port(repo=repo) == 4100
+    assert cli.pick_port(repo=other) == 4101
+    with pytest.raises(runtime.UsageError, match="unassigned port"):
+        cli.pick_port(repo=other, port=4100)
+
+
 
 
 def test_bad_settlement_ids_report_failure_and_mixed_dispositions_are_refused(repo, clock, fakes, capsys) -> None:
@@ -231,6 +240,24 @@ def test_bad_protected_state_is_visible_and_not_overwritten(repo, fakes, raw) ->
     assert run("pin", "--new-builder", "--repo", str(repo)) == 2
     assert "protected state" in ProjectWatcher(repo).refresh().error
     assert sd.state.read_bytes() == raw
+
+
+def test_engine_port_only_edit_preserves_roles_and_sessions(repo, clock, fakes) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[], toml="[builder]\nengine = 'opencode'\n[opencode]\nport = 4010\n")
+    eng.st.sessions["builder"] = {"id": "old", "closed": False}
+    eng.save()
+    app = app_for(repo)
+    app.act_engines()
+    form = app.modals[-1]
+    next(field for field in form.fields if getattr(field, "label", "") == "opencode port").edit.text = "4113"
+    form.buttons[0].action(form, app)
+    assert "4113" in app.runner.jobs[-1].argv
+    assert run("engines", "--port", "4113", "--repo", str(repo)) == 0
+    cfg = load_config(eng.cfg.path)
+    assert cfg.opencode.port == 4113 and cfg.roles == eng.cfg.roles
+    assert State.load(eng.sd.state).sessions == eng.st.sessions
+
+
 def test_snapshot_preserves_distinct_non_utf8_path_identities(tmp_path, monkeypatch) -> None:
     repo = Repo(tmp_path)
     monkeypatch.setattr(repo, "raw", lambda *args: b"?? caf\xe9.txt\0?? caf\xe8.txt\0" if args[0] == "status" else b"")

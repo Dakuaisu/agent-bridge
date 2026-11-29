@@ -57,15 +57,21 @@ def roles_from(a: argparse.Namespace) -> dict[str, tuple[str, str]]:
     return {role: parse_role(getattr(a, role)) for role in ROLES if getattr(a, role, None)}
 
 
-def pick_port(start: int = 4100, end: int = 4200) -> int:
-    for port in range(start, end):
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    raise runtime.UsageError(f"no free port between {start} and {end}; pass --port")
+def _port_available(port: int) -> bool:
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def pick_port(*, repo: Path, port: int | None = None) -> int:
+    try:
+        return registry.claim_opencode_port(repo, [port] if port is not None else range(4100, 4200),
+                                            (lambda _: True) if port is not None else _port_available)
+    except (OSError, ValueError) as e:
+        raise runtime.UsageError(f"could not assign a port for {repo}: {e}") from e
 
 
 def _project_state(repo: Path) -> StateDir:
@@ -210,7 +216,7 @@ def _init_owned(a: argparse.Namespace, sd: StateDir) -> int:
     exists = lambda rel: (repo / rel).exists()  # noqa: E731
     decisions = "docs/TRADEOFFS.md" if exists("docs/TRADEOFFS.md") and not exists("docs/DECISIONS.md") else "docs/DECISIONS.md"
     uses_opencode = any(engine == "opencode" for engine, _ in roles.values())
-    port = a.port or (pick_port() if uses_opencode else None)
+    port = pick_port(repo=repo, port=a.port) if uses_opencode or a.port is not None else None
     text = render_config_template(
         name=a.name or repo.name,
         created=f"{now():%Y-%m-%d %H:%M}",
@@ -285,7 +291,7 @@ def _init_new_project(a: argparse.Namespace, sd: StateDir) -> Config:
     if taken:
         raise runtime.UsageError(f"{', '.join(taken)} already exist; adopt them with `init` and `approve`, or change them with `decide`")
     roles = roles_from(a)
-    port = a.port or (pick_port() if any(e == "opencode" for e, _ in roles.values()) else None)
+    port = pick_port(repo=repo, port=a.port) if a.port is not None or any(e == "opencode" for e, _ in roles.values()) else None
     atomic_write_text(path, render_config_template(name=a.name or repo.name, created=f"{now():%Y-%m-%d %H:%M}", roles=roles, opencode_port=port), root=repo)
     cfg = load_config(path)
     registry.remember(cfg.project.repo, cfg.project.name)
@@ -692,7 +698,7 @@ def cmd_engines(a: argparse.Namespace) -> int:
                 raise runtime.UsageError(f"--{role}-effort: expected a non-empty effort name or 'default'")
             efforts[role] = None if value == "default" else value
     wanted = _EngineChanges(roles_from(a), efforts, a.port)
-    if not (wanted.models or wanted.efforts):
+    if not (wanted.models or wanted.efforts or wanted.port is not None):
         for role in ROLES:
             r = cfg.role(role)
             print(f"{role + ':':<12} {r.engine} {r.engine_model()}" + (f" (effort {_effort_text(r.variant)})" if r.variant else ""))
@@ -715,12 +721,13 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
 
     changed = {role: em for role, em in wanted.models.items() if _role_text(*em, role) != _role_text(cfg.role(role).engine, cfg.role(role).model, role)}
     efforts = {role: variant for role, variant in wanted.efforts.items() if role in changed or cfg.role(role).variant != variant}
-    if not (changed or efforts):
+    port_change = wanted.port is not None and wanted.port != cfg.opencode.port
+    if not (changed or efforts or port_change):
         print("nothing to change: those roles already use the requested settings")
         return EXIT_OK
     after = {r: changed.get(r, (cfg.role(r).engine, cfg.role(r).model)) for r in ROLES}
     uses_opencode = any(engine == "opencode" for engine, _ in after.values())
-    chosen_port = wanted.port or (pick_port() if uses_opencode and not cfg.opencode.port else None)
+    chosen_port = wanted.port if port_change else (pick_port(repo=sd.repo) if uses_opencode and not cfg.opencode.port else None)
     text = rewrite_roles(cfg.path.read_text(encoding="utf-8"), changed, efforts=efforts, opencode_port=chosen_port)
     try:
         new_cfg = config_from_dict(tomllib.loads(text), cfg.path)
@@ -734,6 +741,8 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
             raise runtime.UsageError(f"could not rewrite [{role}] variant in {cfg.path.name}; edit it by hand")
     st = State.load(sd.state)
     drift_before = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
+    if chosen_port is not None and port_change:
+        pick_port(repo=sd.repo, port=chosen_port)
     atomic_write_text(cfg.path, text, root=sd.repo)
     for role, (engine, _) in changed.items():
         info = st.sessions.get(role) or {}
@@ -750,8 +759,10 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
             parts.append(f"effort {_effort_text(old.variant)} -> {_effort_text(new.variant)}")
         if parts:
             summaries.append(f"{role}: {', '.join(parts)}")
+    if chosen_port is not None:
+        summaries.append(f"opencode port {cfg.opencode.port or 'unset'} -> {chosen_port}")
     summary = "; ".join(summaries)
-    print(f"changed {summary}" + (f"; opencode port {chosen_port}" if chosen_port else ""))
+    print(f"changed {summary}")
     if st.contract:
         if drift_before:
             print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve --reapprove`")

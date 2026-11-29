@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import fcntl
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -68,3 +68,27 @@ def forget(repo: Path | str) -> None:
         key = str(Path(repo).resolve())
         with _edit_projects() as items:
             items[:] = [p for p in items if p["repo"] not in (key, str(repo))]
+
+
+def claim_opencode_port(repo: Path, candidates: Iterable[int], available: Callable[[int], bool]) -> int:
+    """Reserve an idle project's assignment too, under a separate, stable lock inode."""
+    home = state_home()
+    home.mkdir(parents=True, exist_ok=True)
+    key = str(repo.resolve())
+    file = home / "opencode-ports.json"
+    with open_append(home, home / "opencode-ports.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assignments = read_json(file, default={})
+        if not isinstance(assignments, dict) or not all(type(port) is int for port in assignments.values()):
+            raise ValueError(f"invalid port registry: {file}")
+        owners = {port: project for project, port in assignments.items() if project != key}
+        for port in candidates:
+            if not 1 <= port <= 65535:
+                raise ValueError(f"invalid opencode port {port}")
+            if port in owners or (port != assignments.get(key) and not available(port)):
+                continue
+            if port != assignments.get(key):
+                assignments[key] = port
+                atomic_write_json(file, assignments, root=home)
+            return port
+    raise ValueError("no available opencode port in the requested range; choose an unassigned port")
