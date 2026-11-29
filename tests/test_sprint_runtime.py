@@ -32,3 +32,18 @@ def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> N
     assert (failed / item.name).read_bytes() == bad
     assert (failed / "00-say.error.txt").read_text().strip()
     assert "OWNER INPUT SET ASIDE (00-say.json)" in review_log(repo)
+
+
+def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="" if kwargs.get("encoding") else b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    repo = Repo(tmp_path)
+    repo.status()
+    repo.out("diff", "--stat", "HEAD")
+    assert all("core.fsmonitor=false" in cmd and "core.hooksPath=/dev/null" in cmd for cmd in calls)
+    assert {"--no-ext-diff", "--no-textconv"} <= set(calls[1])

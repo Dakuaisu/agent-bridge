@@ -42,3 +42,25 @@ def test_bad_protected_state_is_visible_and_not_overwritten(repo, fakes, raw) ->
     assert run("pin", "--new-builder", "--repo", str(repo)) == 2
     assert "protected state" in ProjectWatcher(repo).refresh().error
     assert sd.state.read_bytes() == raw
+def test_snapshot_preserves_distinct_non_utf8_path_identities(tmp_path, monkeypatch) -> None:
+    repo = Repo(tmp_path)
+    monkeypatch.setattr(repo, "raw", lambda *args: b"?? caf\xe9.txt\0?? caf\xe8.txt\0" if args[0] == "status" else b"")
+    stats = {b"caf\xe9.txt": 3, b"caf\xe8.txt": 3}
+    monkeypatch.setattr(repo, "out", lambda *args: "")
+    monkeypatch.setattr(repo, "head", lambda: None)
+    lstat = os.lstat
+
+    def fake_stat(path, *a, **kw):
+        if isinstance(path, bytes) and os.path.basename(path) in stats:
+            return SimpleNamespace(st_size=stats[os.path.basename(path)], st_mtime_ns=1, st_ctime_ns=1)
+        return lstat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", fake_stat)
+    before = repo.snapshot()
+    assert len(before.status) == 2
+    for suffix, size in ((b"\xe9", 4), (b"\xe8", 5)):
+        stats[b"caf" + suffix + b".txt"] = size
+        after = repo.snapshot()
+        assert before.fingerprint() != after.fingerprint()
+        assert repo.changed_paths(before, after) == [f"caf\\x{suffix.hex()}.txt"]
+        before = after

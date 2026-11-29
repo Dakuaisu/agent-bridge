@@ -4,6 +4,8 @@ remote refs for push detection. The bridge never commits, pushes or edits git co
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -20,9 +22,10 @@ class Snapshot:
     status: dict[str, str] = field(default_factory=dict)
     diffs: dict[str, str] = field(default_factory=dict)
     remotes: dict[str, str] = field(default_factory=dict)
+    files: dict[str, str] = field(default_factory=dict)
 
     def fingerprint(self) -> str:
-        blob = repr((self.head, sorted(self.status.items()), sorted(self.diffs.items())))
+        blob = repr((self.head, sorted(self.status.items()), sorted(self.diffs.items()), sorted(self.files.items())))
         return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -43,11 +46,22 @@ class Repo:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
 
+    @staticmethod
+    def _argv(args: tuple[str, ...]) -> list[str]:
+        # These reads run outside the builder sandbox. Do not launch configured helpers or refresh the index.
+        git = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        if args[:1] == ("diff",):
+            return [*git, "diff", "--no-ext-diff", "--no-textconv", *args[1:]]
+        return [*git, *args]
+
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True)
+        return subprocess.run(self._argv(args), cwd=self.root, capture_output=True, encoding="utf-8", errors="replace")
 
     def out(self, *args: str) -> str:
         return self.run(*args).stdout
+
+    def raw(self, *args: str) -> bytes:
+        return subprocess.run(self._argv(args), cwd=self.root, capture_output=True).stdout
 
     def is_git(self) -> bool:
         return self.run("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
@@ -60,31 +74,48 @@ class Repo:
         result = self.run("rev-parse", "--verify", "--quiet", "HEAD")
         return result.stdout.strip() or None
 
+    def _listed(self) -> list[tuple[str, str, bytes]]:
+        """(code, name, raw path) for each path git status lists; -z leaves the names unquoted."""
+        fields = iter(self.raw("status", "--porcelain", "-z", "--untracked-files=all", "--", ".", *EXCLUDES).split(b"\0"))
+        listed = []
+        for entry in fields:
+            if len(entry) > 3:
+                listed.append((entry[:2].decode("ascii", "replace"), entry[3:].decode("utf-8", "surrogateescape"), entry[3:]))
+                if b"R" in entry[:2] or b"C" in entry[:2]:
+                    next(fields, None)
+        return listed
+
     def status(self) -> dict[str, str]:
-        entries: dict[str, str] = {}
-        for line in self.out("status", "--porcelain", "--untracked-files=all", "--", ".", *EXCLUDES).splitlines():
-            if len(line) > 3:
-                path = line[3:]
-                if " -> " in path:
-                    path = path.split(" -> ", 1)[1]
-                entries[path.strip('"')] = line[:2]
-        return entries
+        return {_display_path(name): code for code, name, _ in self._listed()}
+
+    def _file_stats(self, listed: list[tuple[str, str, bytes]]) -> dict[str, str]:
+        """Size and change times of each untracked path, whose content git diff does not cover: one lstat each."""
+        root = os.fsencode(self.root)
+        stats: dict[str, str] = {}
+        for code, name, path in listed:
+            if code != "??":
+                continue
+            try:
+                st = os.lstat(os.path.join(root, path))
+            except OSError:
+                continue
+            stats[name] = f"{st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}"
+        return stats
 
     def diffs(self) -> dict[str, str]:
-        args = ["diff", "--no-color", "--no-ext-diff"]
-        args += ["HEAD"] if self.head() else ["--cached"]
-        text = self.out(*args, "--", ".", *EXCLUDES)
+        base = "HEAD" if self.head() else self.out("hash-object", "-t", "tree", "/dev/null").strip()
+        args = ["diff", "--no-color", base]
         sections: dict[str, str] = {}
         current, buf = None, []
-        for line in text.splitlines(keepends=True):
-            if line.startswith("diff --git "):
+        for line in io.BytesIO(self.raw(*args, "--", ".", *EXCLUDES)):
+            if line.startswith(b"diff --git "):
                 if current:
-                    sections[current] = hashlib.sha256("".join(buf).encode()).hexdigest()
-                current, buf = line.rstrip("\n").split(" b/", 1)[-1], [line]
+                    sections[current] = hashlib.sha256(b"".join(buf)).hexdigest()
+                current, buf = line.rstrip(b"\n").decode("utf-8", "surrogateescape").split(" b/", 1)[-1], [line]
             else:
                 buf.append(line)
         if current:
-            sections[current] = hashlib.sha256("".join(buf).encode()).hexdigest()
+            sections[current] = hashlib.sha256(b"".join(buf)).hexdigest()
         return sections
 
     def remotes(self) -> dict[str, str]:
@@ -95,7 +126,9 @@ class Repo:
         return refs
 
     def snapshot(self) -> Snapshot:
-        return Snapshot(head=self.head(), status=self.status(), diffs=self.diffs(), remotes=self.remotes())
+        listed = self._listed()
+        status = {name: code for code, name, _ in listed}
+        return Snapshot(head=self.head(), status=status, diffs=self.diffs(), remotes=self.remotes(), files=self._file_stats(listed))
 
     def changed_paths(self, before: Snapshot, after: Snapshot) -> list[str]:
         paths = set()
@@ -105,10 +138,13 @@ class Repo:
         for path in set(before.diffs) | set(after.diffs):
             if before.diffs.get(path) != after.diffs.get(path):
                 paths.add(path)
+        for path in set(before.files) | set(after.files):
+            if before.files.get(path) != after.files.get(path):
+                paths.add(path)
         if before.head != after.head and after.head:
             span = f"{before.head}..{after.head}" if before.head else after.head
             paths.update(p for p in self.out("diff", "--name-only", span).splitlines() if p)
-        return sorted(paths)
+        return sorted(_display_path(p) for p in paths)
 
     def diff_summary(self, before: str, after: str, files: int = 12) -> str:
         """Which files the new commits touched, from git's own --stat, capped for the supervisor's message."""
@@ -148,3 +184,7 @@ class Repo:
 
 def attribution_problems(commit: CommitInfo) -> list[str]:
     return [m.group(0).strip() for m in ATTRIBUTION.finditer(f"{commit.subject}\n{commit.body}")]
+
+
+def _display_path(path: str) -> str:
+    return "".join(f"\\x{ord(c) - 0xdc00:02x}" if "\udc80" <= c <= "\udcff" else "\\\\" if c == "\\" else c for c in path)
