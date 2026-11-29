@@ -34,6 +34,22 @@ def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> N
     assert "OWNER INPUT SET ASIDE (00-say.json)" in review_log(repo)
 
 
+def test_sandbox_preflight_names_git_metadata_outside_its_roots(repo, clock, monkeypatch) -> None:
+    cfg = "[safety]\nsandbox = 'on'\n"
+    eng = make_engine(repo, clock, builder=[], supervisor=[], planner=[], toml=cfg)
+    git_dirs = eng.repo.out("rev-parse", "--git-dir", "--git-common-dir").splitlines()
+    assert not sandbox.excluded_git_dirs(repo, git_dirs)
+    monkeypatch.setattr(runtime, "version_warning", lambda *args: None)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+    monkeypatch.setattr(sandbox, "writable_roots", lambda *_: [str(repo)])
+    external = repo.parent / "metadata"
+    monkeypatch.setattr(eng.repo, "out", lambda *args: f"{external}/worktrees/linked\n{external}\n")
+    fatal, warnings = runtime.preflight(eng, roles=("builder",))
+    assert not fatal
+    assert any(str(external) in w and "safety.sandbox_writable" in w for w in warnings)
+    assert str(external) not in sandbox.profile(repo)
+
+
 def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
     calls = []
 

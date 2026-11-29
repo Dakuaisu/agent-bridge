@@ -59,6 +59,13 @@ def _quote(path: str) -> str:
     return path.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def excluded_git_dirs(repo: Path, paths: list[str], extra: tuple[str, ...] = ()) -> list[Path]:
+    """Report the paths git needs without granting any additional write permissions."""
+    roots = [Path(p) for p in writable_roots(repo, extra)]
+    dirs = {Path(os.path.realpath(repo / p)) for p in paths if p}
+    return sorted(d for d in dirs if not any(d.is_relative_to(root) for root in roots))
+
+
 def profile(repo: Path, extra: tuple[str, ...] = ()) -> str:
     home = os.path.realpath(Path.home())
     allowed = [f'      (subpath "{_quote(root)}")' for root in writable_roots(repo, extra)]

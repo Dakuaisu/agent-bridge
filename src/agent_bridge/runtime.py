@@ -223,6 +223,10 @@ def preflight(engine: ContractEngine, roles: tuple[str, ...] = ROLES) -> tuple[l
         fatal.append("safety.sandbox is \"on\", but sandbox-exec is not available here (macOS only); set it to \"auto\" or \"off\"")
     elif engine.cfg.safety.sandbox == "on" and engine.cfg.role("builder").engine != "claude-code":
         warnings.append("safety.sandbox applies to a Claude Code builder only; this opencode builder is not sandboxed")
+    elif "builder" in roles and engine.cfg.role("builder").engine == "claude-code" and sandbox.applies(engine.cfg.safety.sandbox):
+        dirs = engine.repo.out("rev-parse", "--git-dir", "--git-common-dir").splitlines()
+        for directory in sandbox.excluded_git_dirs(engine.cfg.project.repo, dirs, engine.cfg.safety.sandbox_writable):
+            warnings.append(f"git directory {directory} is outside the builder sandbox; an owner can add {directory} to safety.sandbox_writable if needed")
     p = engine.cfg.project
     if p.supervisor_rules and not p.supervisor_rules.exists():
         warnings.append(f"project.supervisor_rules names {p.supervisor_rules.relative_to(p.repo)}, which does not exist; the supervisor runs without project rules")
