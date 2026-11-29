@@ -138,6 +138,8 @@ class State:
     planner_queue: list[str] = field(default_factory=list)
     supervisor_notes: list[str] = field(default_factory=list)
     replan_history: dict[str, list[str]] = field(default_factory=dict)
+    plan_change_seq: int = 0
+    change_settlements: dict[str, str] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=dict)
 
     @classmethod

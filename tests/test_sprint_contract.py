@@ -16,6 +16,19 @@ from test_cli import fakes, run  # noqa: F401 (fixture re-export)
 from test_planner import REVIEW, replan
 
 
+def test_decide_settles_only_addressed_autonomous_decisions(repo, clock) -> None:
+    edit = change([("docs/OPEN.md", "The owner supplies it.", "Use the sample.")], kickoff="Apply the sample.")
+    eng = adopt(repo, clock, planner=[edit], builder=["applied"], supervisor=[DONE])
+    ledger = eng.cfg.project.decisions
+    for title in ("Fixture A", "Fixture B", "Fixture C"):
+        contract.append_decision(ledger, title=title, decided_by="planner", status=contract.AUTONOMOUS, body="Fixture only.")
+    first, second, third = [item.ident for item in owner.ledger_items(ledger) if item.kind == "decision"][-3:]
+    doc = f"## D1 Accept the first ({first})\nDecision: accept as is\n\n## D2 Review later ({second})\nDecision: defer\n\n## Done when\n- [ ] D1 applied"
+    eng.decide(repo / "owner.md", text=doc)
+    assert eng.run() == 0
+    items = [item.ident for item in owner.ledger_items(ledger)]
+    assert first not in items and second in items and third in items
+    assert "RESOLVED (owner decision DEC-" in ledger.read_text()
 
 
 @pytest.mark.parametrize("setting,edit", [("safety.sandbox", "[safety]\nsandbox = 'off'\n"), ("project.verify", "verify = 'fixture-check'\n")])
@@ -70,3 +83,20 @@ def test_decide_auto_approve_stops_after_two_automatic_answers(repo, clock) -> N
     assert eng.run() == 3 and eng.st.phase == "INTERVIEW"
     assert len(eng.backends["planner"].sent) == 3
     assert "DECIDE AUTOMATIC INTERVIEW LIMIT" in review_log(repo)
+
+
+
+
+def test_missing_proposal_display_keeps_id_and_owner_can_reject(repo, clock) -> None:
+    proposed = change([("docs/PRD.md", "- No GUI.", "- No GUI, no web UI.")], material="yes", title="Fixture proposal")
+    # The display copy is absent in this fixture; the protected proposal and blocks are retained.
+    eng = adopt(repo, clock, planner=[proposed] * 3, builder=["one", "two", "three", "four"],
+                supervisor=[replan(), ok("1", scope="none"), replan(), ok("2", scope="none"), replan(), ok("3", scope="none")])
+    eng.kickoff("go")
+    assert eng.run(exchanges=2) == 0
+    (eng.sd.plan / "changes" / "PC-001.json").unlink()
+    assert eng.run(exchanges=1) == 0
+    assert [c["id"] for c in eng.waiting_changes()] == ["PC-001", "PC-002", "PC-003"]
+    assert [c["id"] for c in ProjectWatcher(repo).refresh().waiting_changes] == ["PC-001", "PC-002", "PC-003"]
+    assert eng.approve_changes(["PC-001"], reject=True, reason="fixture declined") == ["PC-001: rejected"]
+    assert [c["id"] for c in eng.waiting_changes()] == ["PC-002", "PC-003"]

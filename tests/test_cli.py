@@ -345,7 +345,7 @@ def test_approve_done_records_phases_finished_before_agent_bridge(repo: Path, fa
         (("run", "--kickoff", "go"), 0),
         (("approve", "--no-run"), 0),
         (("approve", "--done", "1"), 0),
-        (("approve", "PC-001"), 0),
+        (("approve", "PC-001"), 3),
         (("decide", "OWNER.md", "--no-run"), 0),
         (("say", "use your recommendations"), 3),
         (("pin", "--new-builder"), 0),

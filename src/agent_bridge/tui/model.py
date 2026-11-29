@@ -19,7 +19,7 @@ from agent_bridge.planner import load_questions
 from agent_bridge.protocol import Question, parse_planner, render_questions
 from agent_bridge.repo import Repo
 from agent_bridge.report import review_warnings
-from agent_bridge.statedir import StateDir, control_dir, lock_holder, read_json
+from agent_bridge.statedir import StateDir, control_dir, lock_holder
 from agent_bridge.tui.text import one_line
 
 PLANNER_PHASES = ("PLANNING", "DRAFTING", "REPLANNING")
@@ -421,16 +421,8 @@ class ProjectWatcher:
             self._cache["warnings"] = review_warnings(self.sd.review_log, self._last_launch)
         snap.warnings = self._cache.get("warnings", [])
         changes_dir = self.sd.plan / "changes"
-        if self._changed("changes", changes_dir):
-            out = []
-            for p in sorted(changes_dir.glob("PC-*.json")) if changes_dir.is_dir() else []:
-                try:
-                    data = read_json(p)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(data, dict):
-                    out.append(data)
-            self._cache["changes"] = out
+        if self._changed("changes", changes_dir, sd.trusted_changes, sd.state):
+            self._cache["changes"] = sd.plan_changes(st.blocked)
         snap.changes = self._cache.get("changes", [])
         if cfg:
             self._refresh_contract(snap, cfg, st)
@@ -451,7 +443,7 @@ class ProjectWatcher:
 
     def _refresh_contract(self, snap: Snapshot, cfg: Config, st: State) -> None:
         p = cfg.project
-        docs = (p.decisions, p.open_items, self.sd.plan / "changes")
+        docs = (p.decisions, p.open_items, self.sd.plan / "changes", self.sd.trusted_changes, self.sd.state)
         if self._changed("todo", *docs):
             try:
                 self._cache["todo"] = owner.collect(p.decisions, [p.open_items], self._cache.get("changes", []))

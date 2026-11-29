@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -192,6 +193,8 @@ def running(root: Path, *, hold_lock: bool = True) -> tuple[Path, BridgeLock | N
         },
     )
     atomic_write_text(sd.plan / "changes" / "PC-001.diff", "--- a/docs/PRD.md\n+++ b/docs/PRD.md\n@@ -12 +12 @@\n-- R-4: pair entries within a 3-day date window.\n+- R-4: pair entries within a per-bank date window (3 days; 4 for late posters).\n")
+    proposal = json.loads((sd.plan / "changes" / "PC-001.json").read_text())
+    atomic_write_json(sd.trusted_changes / "PC-001.json", {"record": proposal})
     st = State(
         phase="BUILDER_TURN",
         exchange=12,
@@ -202,6 +205,7 @@ def running(root: Path, *, hold_lock: bool = True) -> tuple[Path, BridgeLock | N
         },
         contract={"approved_at": iso(now - timedelta(hours=3)), "by": "owner", "hashes": contract.contract_hashes(cfg), "auto_approve": False, "drift": [], "outside_drift": []},
         phases_done=[{"phase": "Phase 1 - Importers", "exchange": 10, "at": iso(now - timedelta(minutes=17)), "dec": "DEC-003"}],
+        blocked={"changes": {"PC-001": ["R-4", "phase 2"]}, "phases": {}},
         last_verdict={"exchange": 11, "text": "Matcher is sound, but it uses a 5-day window where R-4 says 3.", "at": iso(now)},
     )
     st.save(sd.state)

@@ -80,8 +80,9 @@ def test_change_does_not_approve_existing_same_file_or_other_file_drift(repo: Pa
         from agent_bridge.protocol import parse_planner
 
         out = parse_planner(edit + "\nKICKOFF:\nContinue work.\n")
-        eng.st.replan = {"source": "owner", "doc": "decisions.md"}
-        eng._record_change(out, contract.apply_edits_in_memory(eng.cfg, out.edits, eng.cfg.planning_docs()))
+        eng.st.replan = {"source": "owner", "doc": "decisions.md", "doc_text": "## D1\nContinue work."}
+        eng._record_change(out, contract.apply_edits_in_memory(eng.cfg, out.edits, eng.cfg.planning_docs()),
+                           contract.assess(eng.cfg, out.edits, out.material))
     else:
         eng.st.contract["auto_approve"] = mode == "automatic"
         eng.kickoff("go")

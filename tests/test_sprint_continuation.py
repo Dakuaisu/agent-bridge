@@ -75,6 +75,23 @@ def test_later_decisions_document_is_visibly_refused_while_first_waits(repo, clo
         eng.decide(repo / "c.md", text=REVIEW)
 
 
+@pytest.mark.parametrize("reject", [False, True])
+def test_only_the_settled_phase_is_released_from_its_cap(repo, clock, reject) -> None:
+    edit = change([("docs/PRD.md", "- No GUI.", "- No GUI and no web UI.")], material="yes")
+    eng = adopt(repo, clock, planner=[edit], builder=["report", "continue"], supervisor=[replan(), ok("other", scope="none")])
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == 0
+    for phase in ("phase 1", "phase 2"):
+        item, _ = contract.append_open_item(eng.cfg.project.open_items, title=phase, status="OWNER-BLOCKED", body="cap")
+        eng.st.blocked["phases"][phase] = f"paused at the re-plan cap, {item}"
+        eng.st.replans[phase] = 4
+    eng.st.blocked["changes"]["PC-002"] = ["phase 2"]
+    result = eng.settle_changes(["PC-001"], reject=reject)[0]
+    assert result.outcome == ("rejected" if reject else "approved")
+    assert eng.st.replans == {"phase 2": 4}
+    assert set(eng.st.blocked["phases"]) == {"phase 2"} and set(eng.st.blocked["changes"]) == {"PC-002"}
+    assert "RESOLVED (last proposal settled" in eng.cfg.project.open_items.read_text()
+    assert eng.settle_changes(["PC-001"], reject=reject)[0].outcome == "already settled"
 
 
 def test_new_saves_idea_before_failed_preflight_and_resumes(tmp_path, fakes, monkeypatch) -> None:
@@ -133,6 +150,18 @@ def test_edit_distinguishes_missing_replace_from_explicit_empty(body, valid) -> 
     assert bool(out.edits) is valid and bool(out.errors) is not valid
     if valid:
         assert out.edits[0].replace == ""
+
+
+
+
+def test_bad_settlement_ids_report_failure_and_mixed_dispositions_are_refused(repo, clock, fakes, capsys) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    before = eng.sd.state.read_bytes()
+    assert run("approve", "PC-001", "--reject", "PC-002", "--repo", str(repo)) == 2
+    assert eng.sd.state.read_bytes() == before and not eng.sd.inbox_peek()
+    assert run("approve", "PC-001", "PC-002", "--repo", str(repo)) == 3
+    output = capsys.readouterr().out
+    assert all(f"{pc}: not a plan change" in output for pc in ["PC-001", "PC-002"])
 
 
 

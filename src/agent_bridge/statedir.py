@@ -257,6 +257,22 @@ class StateDir:
         """What the planner proposed for each plan change waiting for the owner; .bridge/plan/changes is the display copy."""
         return self.control / "plan-changes"
 
+    def plan_changes(self, blocked: dict[str, Any]) -> list[dict[str, Any]]:
+        """History is a display artifact; waiting changes are identified by trusted state."""
+        records = {}
+        for p in (self.plan / "changes").glob("PC-*.json"):
+            if (record := read_record(self.repo, p)).get("id") == p.stem and record.get("status") != "awaiting":
+                records[p.stem] = record
+        for pc, affects in blocked.get("changes", {}).items():
+            if not re.fullmatch(r"PC-\d+", pc):
+                continue
+            fixed = read_record(self.control, self.trusted_changes / f"{pc}.json").get("record")
+            record = fixed if isinstance(fixed, dict) else {}
+            records[pc] = {**record, "id": pc, "status": "awaiting", "affects": affects,
+                           "title": record.get("title", "Protected proposal unavailable"),
+                           "diff": f".bridge/plan/changes/{pc}.diff"}
+        return [records[pc] for pc in sorted(records)]
+
     @property
     def stop_file(self) -> Path:
         return self.root / "STOP"

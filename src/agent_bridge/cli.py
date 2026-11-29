@@ -319,9 +319,10 @@ def cmd_approve(a: argparse.Namespace) -> int:
                 print(line)
             return EXIT_OK
         if ids:
-            for line in engine.approve_changes(ids, reject=bool(a.reject), reason=a.reason or ""):
-                print(line)
-            return EXIT_OK
+            results = engine.settle_changes(ids, reject=bool(a.reject), reason=a.reason or "")
+            for result in results:
+                print(result.message)
+            return EXIT_PAUSED if any(result.outcome == "refused" for result in results) else EXIT_OK
         code = _approve_contract(a, engine)
     if a.background and not a.no_run and code == EXIT_OK:
         pid = runtime.spawn_background(repo, background_run_argv(a, repo, cfg), sd)
@@ -470,8 +471,7 @@ def status_info(cfg, sd: StateDir) -> dict[str, Any]:
             "write_guard": b.capabilities().write_guard,
             "session": None if session.get("closed") else session.get("id"),
         }
-    changes = [read_json(p) for p in sorted((sd.plan / "changes").glob("PC-*.json"))]
-    waiting = [c for c in changes if isinstance(c, dict) and c.get("status") == "awaiting"]
+    waiting = [c for c in sd.plan_changes(st.blocked) if c.get("status") == "awaiting"]
     drift = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
     t = now()
     turn = None
@@ -638,8 +638,7 @@ def cmd_say(a: argparse.Namespace) -> int:
 def cmd_review(a: argparse.Namespace) -> int:
     repo, cfg, sd = load_project(a)
     sd.ensure()
-    changes = [read_json(p) for p in sorted((sd.plan / "changes").glob("PC-*.json"))]
-    found = owner.collect(cfg.project.decisions, [cfg.project.open_items], [c for c in changes if isinstance(c, dict)])
+    found = owner.collect(cfg.project.decisions, [cfg.project.open_items], sd.plan_changes(State.load(sd.state).blocked))
     text = owner.render_todo(cfg.project.name, repo, found, now())
     atomic_write_text(sd.owner_todo, text, root=repo)
     print(text)

@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_bridge import contract, prompts
+from agent_bridge import contract, owner, prompts
 from agent_bridge.backends.base import BackendError, select_text
 from agent_bridge.clock import iso
 from agent_bridge.config import ROLES, Config, ConfigError, config_from_dict, load_config
@@ -30,8 +30,8 @@ from agent_bridge.protocol import (
     scope_tokens,
 )
 from agent_bridge.repo import Snapshot
-from agent_bridge.safe_write import unlink
-from agent_bridge.statedir import atomic_write_json, atomic_write_text, read_json
+from agent_bridge.safe_write import atomic_write, read_file, unlink
+from agent_bridge.statedir import atomic_write_json, atomic_write_text, read_record
 
 PLAN_RETRIES = 1
 MAX_AUTO_INTERVIEWS = 2
@@ -80,12 +80,7 @@ class ContractEngine(Engine):
         return contract.rel(self.cfg, Path(path))
 
     def changes(self) -> list[dict[str, Any]]:
-        out = []
-        for p in sorted((self.sd.plan / "changes").glob("PC-*.json")):
-            data = read_json(p)
-            if isinstance(data, dict):
-                out.append(data)
-        return out
+        return self.sd.plan_changes(self.st.blocked)
 
     def _save_change(self, record: dict[str, Any]) -> None:
         atomic_write_json(self.sd.plan / "changes" / f"{record['id']}.json", record, root=self.sd.repo)
@@ -568,57 +563,64 @@ class ContractEngine(Engine):
         return [c for c in self.changes() if c.get("status") == "awaiting" and isinstance(c.get("id"), str) and re.fullmatch(r"PC-\d+", c["id"])]
 
     def approve_changes(self, ids: list[str], *, reject: bool = False, reason: str = "") -> list[str]:
+        return [result.message for result in self.settle_changes(ids, reject=reject, reason=reason)]
+
+    def settle_changes(self, ids: list[str], *, reject: bool = False, reason: str = "") -> list[Settlement]:
         waiting = {c["id"]: c for c in self.waiting_changes()}
         chosen = ids or (list(waiting) if not reject else [])
-        messages = []
-        for pc in chosen:
+        results_out: list[Settlement] = []
+        for pc in dict.fromkeys(chosen):
             record = waiting.get(pc)
             if record is None:
-                messages.append(f"{pc}: not a plan change waiting for the owner")
+                previous = self.st.change_settlements.get(pc)
+                intended = "rejected" if reject else "approved"
+                if previous == intended:
+                    results_out.append(Settlement("already settled", f"{pc}: already {previous}"))
+                else:
+                    detail = f"already {previous}; not changed" if previous else "not a plan change waiting for the owner"
+                    results_out.append(Settlement("refused", f"{pc}: {detail}"))
                 continue
             trusted_path = self.sd.trusted_changes / f"{pc}.json"
-            try:
-                trusted = read_json(trusted_path, default=None)
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                trusted = None
+            trusted = read_record(self.sd.control, trusted_path)
             try:
                 valid = self._valid_change_copy(trusted, pc)
             except (OSError, ValueError):
                 valid = False
             if not valid:
-                messages.append(f"{pc}: protected proposal is missing or invalid; not settled. Ask for a new re-plan")
+                results_out.append(Settlement("refused", f"{pc}: protected proposal is missing or invalid; not settled. Ask for a new re-plan"))
                 continue
-            display = {k: record.get(k) for k in trusted["record"]}
+            display_file = read_record(self.sd.repo, self.sd.plan / "changes" / f"{pc}.json")
+            display = {k: display_file.get(k) for k in trusted["record"]}
             try:
-                diff = (self.cfg.project.repo / trusted["record"]["diff"]).read_text(encoding="utf-8")
+                diff = read_file(self.sd.repo, self.sd.repo / trusted["record"]["diff"]).decode("utf-8")
             except (OSError, UnicodeError):
                 diff = None
-            if {"record": display, "diff": diff} != {"record": trusted["record"], "diff": trusted["diff"]}:
+            if display_file.get("status") != "awaiting" or {"record": display, "diff": diff} != {"record": trusted["record"], "diff": trusted["diff"]}:
                 self.j.review(
                     f"PLAN CHANGE {pc} ALTERED ON DISK",
                     f".bridge/plan/changes/{pc}.json or its diff no longer match what the planner proposed; "
                     + ("it was rejected as the planner proposed it" if reject else "nothing was applied"),
                 )
-                record.update(trusted["record"])
                 if not reject:
-                    messages.append(f"{pc}: its files in .bridge/plan/changes changed after the planner proposed it; not applied. Reject it, or ask for a new re-plan")
+                    results_out.append(Settlement("refused", f"{pc}: its files in .bridge/plan/changes changed after the planner proposed it; not applied. Reject it, or ask for a new re-plan"))
                     continue
+            record = {**display_file, **trusted["record"]} if display_file else dict(trusted["record"])
             when = iso(self.now())
             if reject:
                 record.update(status="rejected", settled=when, reason_rejected=reason)
                 contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"REJECTED by the owner: {reason or 'no reason given'}", root=self.sd.repo)
                 self.st.supervisor_notes.append(f'The owner rejected {pc} ({record["title"]}): "{reason}". The plan is unchanged.')
-                messages.append(f"{pc}: rejected")
+                results_out.append(Settlement("rejected", f"{pc}: rejected"))
             else:
                 from agent_bridge.protocol import Edit
 
                 try:
                     results = contract.apply_edits_in_memory(self.cfg, [Edit(**e) for e in record["edits"]], self.cfg.planning_docs())
                 except contract.EditError as e:
-                    messages.append(f"{pc}: cannot apply any more ({e}); reject it, or ask for a new re-plan")
+                    results_out.append(Settlement("refused", f"{pc}: cannot apply any more ({e}); reject it, or ask for a new re-plan"))
                     continue
-                if any(hashlib.sha256(r.before.encode("utf-8")).hexdigest() != trusted["before"][self.rel(r.path)] for r in results if self.rel(r.path) in trusted["before"]):
-                    messages.append(f"{pc}: a contract file changed since the proposal; not applied. Reject it, or ask for a new re-plan")
+                if any(r.before_hash() != trusted["before"][self.rel(r.path)] for r in results if self.rel(r.path) in trusted["before"]):
+                    results_out.append(Settlement("refused", f"{pc}: a contract file changed since the proposal; not applied. Reject it, or ask for a new re-plan"))
                     continue
                 contract.write_results(results, root=self.sd.repo)
                 self._rehash_contract(results)
@@ -626,15 +628,36 @@ class ContractEngine(Engine):
                 contract.set_decision_status(self.cfg.project.decisions, record["dec"], f"APPROVED by the owner {when[:10]}", root=self.sd.repo)
                 self.st.planner_queue.append(f"The owner approved plan change {pc} {record['title']} ({record['dec']}; diff {record['diff']}). Re-read the changed parts.")
                 self.st.supervisor_notes.append(f"The owner approved {pc} ({record['title']}); it is now part of the contract.")
-                messages.append(f"{pc}: approved and applied")
+                results_out.append(Settlement("approved", f"{pc}: approved and applied"))
             if record.get("open_item"):
                 contract.set_open_status(self.cfg.project.open_items, record["open_item"], f"RESOLVED ({record['status']} by the owner {when[:10]})", root=self.sd.repo)
-            self.st.blocked.get("changes", {}).pop(pc, None)
-            self._save_change(record)
+            self._release_settled_phase(pc, when)
+            self.st.change_settlements[pc] = record["status"]
+            self.save()
+            try:
+                self._save_change(record)
+            except OSError as e:
+                self.j.review(f"PLAN CHANGE {pc} DISPLAY WRITE FAILED", str(e))
             unlink(self.sd.control, trusted_path)
             self.j.review(f"PLAN CHANGE {pc} {record['status'].upper()} by the owner", reason)
         self.save()
-        return messages
+        return results_out
+
+    def _release_settled_phase(self, pc: str, when: str) -> None:
+        st = self.st
+        waiting = st.blocked.get("changes", {})
+        links = st.blocked.get("change_phases", {})
+        tokens = set(waiting.pop(pc, [])) | set(links.pop(pc, []))
+        for phase in sorted(tokens):
+            reason = st.blocked.get("phases", {}).get(phase, "")
+            cap = re.fullmatch(r"paused at the re-plan cap, (OPEN-\d+)", reason)
+            if not cap or any(phase in affects or phase in links.get(other, []) for other, affects in waiting.items()):
+                continue
+            contract.set_open_status(self.cfg.project.open_items, cap[1], f"RESOLVED (last proposal settled {when[:10]})", root=self.sd.repo)
+            del st.blocked["phases"][phase]
+            st.replans.pop(phase, None)
+            st.replan_history.pop(phase, None)
+            self.j.review(f"RE-PLAN PAUSE LIFTED for {display_token(phase)}", f"{pc} was the last waiting change for this phase.")
 
     # ------------------------------------------------------------------ owner decisions
 
@@ -874,11 +897,22 @@ class ContractEngine(Engine):
         self.save()
         return None
 
+    def _next_change_id(self) -> str:
+        if not self.st.plan_change_seq:  # legacy approval: recover the highest allocated id
+            ids = list(self.st.blocked.get("changes", {}))
+            for directory in (self.sd.plan / "changes", self.sd.trusted_changes):
+                ids += [p.stem for p in directory.glob("PC-*.json")]
+            ids += re.findall(r"(?m)^- Change: (PC-\d+)\b", _read(self.cfg.project.decisions))
+            self.st.plan_change_seq = max((int(pc[3:]) for pc in ids if re.fullmatch(r"PC-\d{1,12}", pc)), default=0)
+        self.st.plan_change_seq += 1
+        self.save()  # reserve the id even if writing the proposal is interrupted
+        return f"PC-{self.st.plan_change_seq:03d}"
+
     def _record_change(self, out: PlannerOutput, results: list[contract.EditResult], assessment: contract.Assessment) -> int | None:
         st, cfg = self.st, self.cfg
         rp = st.replan or {}
         source = rp.get("source")
-        pc = f"PC-{len(list((self.sd.plan / 'changes').glob('PC-*.json'))) + 1:03d}"
+        pc = self._next_change_id()
         diff_path = self.sd.plan / "changes" / f"{pc}.diff"
         atomic_write_text(diff_path, contract.unified_diff(cfg, results), root=self.sd.repo)
         diff_rel = f".bridge/plan/changes/{pc}.diff"
@@ -906,7 +940,15 @@ class ContractEngine(Engine):
         )
         why_wait = f"\n\nWhy it waits for the owner: {'; '.join(assessment.reasons)}" if outcome == "awaiting" and assessment.reasons else ""
         body = f"Reason: {out.reason}\n\n{out.ledger}".strip() + why_wait
+        if outcome != "awaiting":
+            contract.write_results(results, root=self.sd.repo)
+            self._rehash_contract(results)
         dec, line = contract.append_decision(cfg.project.decisions, title=f"{pc} {out.title}", decided_by=decided_by, status=status, change=f"{pc} ({diff_rel})", body=body, root=self.sd.repo)
+        if outcome == "owner":
+            addressed = owner.addressed_decisions(rp["doc_text"])
+            for item in owner.ledger_items(cfg.project.decisions):
+                if item.kind == "decision" and item.ident in addressed:
+                    contract.set_decision_status(cfg.project.decisions, item.ident, f"RESOLVED (owner decision {dec})", root=self.sd.repo)
         record: dict[str, Any] = {
             "id": pc,
             "title": out.title,
@@ -943,9 +985,9 @@ class ContractEngine(Engine):
             )
             record["open_item"] = item
             st.blocked.setdefault("changes", {})[pc] = affects
+            if rp.get("token"):
+                st.blocked.setdefault("change_phases", {})[pc] = [rp["token"]]
         else:
-            contract.write_results(results, root=self.sd.repo)
-            self._rehash_contract(results)
             record["applied_at"] = iso(self.now())
             if source != "owner":
                 st.planner_queue.append(f"The plan changed: {pc} {out.title} ({dec}; diff {diff_rel}). Re-read the changed parts: {shown}.")

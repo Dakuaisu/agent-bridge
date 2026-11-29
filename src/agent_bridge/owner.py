@@ -141,6 +141,20 @@ def ledger_items(path: Path) -> list[TodoItem]:
     return items
 
 
+def addressed_decisions(text: str) -> set[str]:
+    """Ledger IDs explicitly named in answered D-items of a submitted owner document."""
+    addressed = set()
+    for _, title, body in _sections(text):
+        if not re.match(r"^D\d+\b", title):
+            continue
+        answer = body.strip()
+        if not answer or re.search(r"(?im)^\s*(?:Decision:\s*)?(?:<|accept as is\s*\||defer\b|pending\b|still blocked\b|TBD\b)", answer):
+            continue
+        if m := re.search(r"\bDEC-\d+\b", title):
+            addressed.add(m[0])
+    return addressed
+
+
 def open_items(path: Path) -> list[TodoItem]:
     text = _read(path)
     items = []
