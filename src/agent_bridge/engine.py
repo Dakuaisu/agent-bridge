@@ -1187,7 +1187,12 @@ class Engine:
         self.notify("complete", "PROJECT COMPLETE", summary.splitlines()[0] if summary else f"at exchange {st.exchange}")
         self.j.console(f"PROJECT COMPLETE at exchange {st.exchange}")
         if self.on_complete:
-            self.on_complete(self)
+            try:
+                self.on_complete(self)
+            except Exception as e:  # report failure does not undo PROJECT COMPLETE
+                detail = f"{type(e).__name__}: {e}. Retry with `agent-bridge report`."
+                self.j.review("PROJECT COMPLETE REPORT FAILED", detail)
+                self.j.console(f"could not write the completion report: {detail}")
         return EXIT_OK
 
     # ------------------------------------------------------------------ waits and sleeps

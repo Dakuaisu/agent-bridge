@@ -175,6 +175,16 @@ def test_stop_observed_since_project_lock_acquisition(repo, clock, monkeypatch, 
     assert len(eng.backends["builder"].sent) == (0 if during_start else 1)
 
 
+def test_completion_report_failure_keeps_project_complete(repo, clock) -> None:
+    def report(_):
+        raise OSError("fixture report unavailable")
+
+    eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE], on_complete=report)
+    eng.kickoff("go")
+    assert eng.run() == 0 and State.load(eng.sd.state).phase == "COMPLETE"
+    assert "PROJECT COMPLETE REPORT FAILED" in review_log(repo) and "agent-bridge report" in review_log(repo)
+
+
 def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
     calls = []
 
