@@ -225,6 +225,12 @@ def test_manual_fresh_builder_retires_once_and_receives_handoff(repo, clock, fak
     assert len([r for r in rows if r["id"] == "old" and r.get("retired")]) == 1
 
 
+def test_live_kickoff_origin_matches_dashboard() -> None:
+    record = {"kind": "kickoff", "ts": "2026-11-29T18:00:00+00:00", "text": "Review the fixture."}
+    for attrs, expect in [({}, "owner"), ({"origin": "owner"}, "owner"), ({"origin": "planner"}, "planner")]:
+        event = {**record, **attrs}
+        assert expect in render_event(event) and stream_line(event).role == expect
+
 
 def test_report_and_watchers_use_persisted_launch_dates(repo, clock, fakes, monkeypatch) -> None:
     eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])

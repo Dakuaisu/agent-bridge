@@ -66,7 +66,8 @@ def render_event(e: dict[str, Any], *, foreground: bool = False) -> str | None:
     if kind == "complete":
         return f"{t}   bridge     PROJECT COMPLETE at exchange {e.get('exchange')}"
     if kind in ("kickoff", "owner_message"):
-        return f"{t}   owner      {_clip(e.get('text', ''))}"
+        who = "planner" if kind == "kickoff" and e.get("origin") == "planner" else "owner"
+        return f"{t}   {who:<11}{_clip(e.get('text', ''))}"
     if kind == "replan":
         return f"{t}   supervisor REPLAN ({e.get('phase')}): {_clip(e.get('problem', ''))}"
     if kind == "plan_change":
