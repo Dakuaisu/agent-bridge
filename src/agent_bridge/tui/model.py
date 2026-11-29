@@ -16,7 +16,7 @@ from agent_bridge.backends.base import READ_ONLY_BY_INSTRUCTION, READ_ONLY_ENFOR
 from agent_bridge.config import CONFIG_NAME, ROLES, Config, ConfigError, load_config
 from agent_bridge.engine import State
 from agent_bridge.planner import load_questions
-from agent_bridge.protocol import parse_planner
+from agent_bridge.protocol import Question, parse_planner, render_questions
 from agent_bridge.repo import Repo
 from agent_bridge.report import review_warnings
 from agent_bridge.statedir import StateDir, control_dir, lock_holder, read_json
@@ -436,9 +436,12 @@ class ProjectWatcher:
             self._refresh_contract(snap, cfg, st)
         snap.roles = self._roles(cfg, st, snap.holder)
         if awaiting_answers(st):
-            if self._changed("questions", self.sd.plan):
+            if (questions := (st.planning or {}).get("questions")):
+                snap.questions = render_questions([Question(**q) for q in questions])
+            elif self._changed("questions", self.sd.plan):
                 self._cache["questions"] = load_questions(self.sd.plan) if self.sd.plan.is_dir() else ""
-            snap.questions = self._cache.get("questions", "")
+            if not snap.questions:
+                snap.questions = self._cache.get("questions", "")
         if st.phase == "PLAN_REVIEW":
             plan = self.sd.plan / "plan.md"
             if self._changed("plan", plan):

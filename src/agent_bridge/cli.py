@@ -158,7 +158,11 @@ def converse(engine, exchanges: int | None) -> int:
     code = engine.run(exchanges=exchanges)
     while sys.stdin.isatty():
         if engine.st.phase == "INTERVIEW":
+            exchanges = engine.answer_run_limit(exchanges)
             engine.plan_answer(read_answers())
+            if exchanges == 0:
+                print("Answers saved; start a new run explicitly to continue.")
+                return EXIT_OK
         elif engine.st.phase == "PLAN_REVIEW":
             if not ask("\nApprove the plan and start building? [y/N] "):
                 print("Not approved. Edit the files if you like, then `agent-bridge approve`.")
@@ -264,13 +268,9 @@ def cmd_new(a: argparse.Namespace) -> int:
     with runtime.acquire_project_lock(sd, argv):
         cfg = _init_new_project(a, sd)
         engine = runtime.build_engine(cfg, sd)
+        engine.plan_new(idea, auto_approve=a.auto_approve)
         if not a.background:
-            def body() -> int:
-                engine.plan_new(idea, auto_approve=a.auto_approve)
-                return converse(engine, None)
-
-            return start(engine, argv, body)
-        engine.plan_new(idea, auto_approve=True)
+            return start(engine, argv, lambda: converse(engine, None))
     pid = runtime.spawn_background(repo, ["run", "--forever", "--repo", str(repo), "--config", str(cfg.path)], sd)
     print(f"planning and building in the background (pid {pid}); watch with `agent-bridge logs -f`")
     return EXIT_OK
@@ -380,13 +380,15 @@ def _approve_contract(a: argparse.Namespace, engine: ContractEngine) -> int | No
 def cmd_decide(a: argparse.Namespace) -> int:
     repo, cfg, sd = load_project(a)
     doc = Path(a.doc).resolve()
-    if not doc.exists():
-        raise runtime.UsageError(f"{doc} does not exist")
+    try:
+        text = doc.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as e:
+        raise runtime.UsageError(f"cannot read decisions document {doc}: {e}") from None
     argv = ["decide", str(doc)]
     try:
         lock = runtime.acquire_project_lock(sd, argv)
     except LockHeld as held:
-        sd.inbox_put("decide", {"doc": str(doc), "auto_approve": a.auto_approve}, iso(now()))
+        sd.inbox_put("decide", {"doc": str(doc), "text": text, "auto_approve": a.auto_approve}, iso(now()))
         print(f"queued for the running bridge (pid {held.info.get('pid', '?')}); the planner takes it at the next step boundary")
         return EXIT_OK
     with lock:
@@ -394,7 +396,7 @@ def cmd_decide(a: argparse.Namespace) -> int:
         engine = runtime.build_engine(cfg, sd)
         if engine.st.contract is None:
             raise runtime.UsageError("there is no approved contract yet; `agent-bridge approve` first")
-        engine.decide(doc, auto_approve=a.auto_approve)
+        engine.decide(doc, auto_approve=a.auto_approve, text=text)
         if a.no_run:
             print("decisions queued; `agent-bridge run --forever` applies them")
             return EXIT_OK
@@ -416,6 +418,8 @@ def cmd_run(a: argparse.Namespace) -> int:
     with runtime.acquire_project_lock(sd, argv):
         cfg = _locked_config(cfg.path, sd)
         engine = runtime.build_engine(cfg, sd, echo=not runtime.in_background(), confirm=confirm_each(sd) if a.confirm_each else None)
+        if a.kickoff and engine.st.contract is None and engine.can_run():
+            raise PlanError("approve a contract before kicking off builder work; saved planning was left unchanged")
 
         def body() -> int:
             if not engine.can_run():
@@ -620,8 +624,12 @@ def cmd_say(a: argparse.Namespace) -> int:
     with lock:
         engine = runtime.build_engine(_locked_config(cfg.path, sd), sd)
         if engine.awaiting_answers():
+            exchanges = engine.answer_run_limit()
             engine.plan_answer(text)
-            return start(engine, argv, lambda: converse(engine, None))
+            if exchanges == 0:
+                print("Answers saved; start a new run explicitly to continue.")
+                return EXIT_OK
+            return start(engine, argv, lambda: converse(engine, exchanges))
         sd.inbox_put("say", payload, iso(now()))
     print("queued: delivered when the bridge next runs (`agent-bridge run --forever`)")
     return EXIT_OK

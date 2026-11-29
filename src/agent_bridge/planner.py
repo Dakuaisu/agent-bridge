@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 import tomllib
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +34,27 @@ from agent_bridge.safe_write import unlink
 from agent_bridge.statedir import atomic_write_json, atomic_write_text, read_json
 
 PLAN_RETRIES = 1
+MAX_AUTO_INTERVIEWS = 2
+MAX_REFUSED_REPLANS = 3
 
 
 class PlanError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Settlement:
+    outcome: str  # approved | rejected | already settled | refused
+    message: str
+
+
+def planning_phase(st) -> str:
+    phase = st.phase
+    if phase == "PAUSED":
+        phase = (st.pause or {}).get("resume")
+    if phase == "SLEEPING":
+        phase = (st.sleep or {}).get("resume")
+    return phase or "IDLE"
 
 
 def _read(path: Path) -> str:
@@ -102,10 +119,12 @@ class ContractEngine(Engine):
     # ------------------------------------------------------------------ the loop
 
     def can_run(self) -> bool:
-        planning = self.st.phase in ("PLANNING", "INTERVIEW", "DRAFTING", "PLAN_REVIEW") or (
-            self.st.phase == "PAUSED" and (self.st.pause or {}).get("resume") in ("PLANNING", "INTERVIEW")
-        )
-        return self.st.contract is not None or planning
+        return self.st.contract is not None or planning_phase(self.st) in ("PLANNING", "INTERVIEW", "DRAFTING", "PLAN_REVIEW")
+
+    def kickoff(self, text: str, *, origin: str = "owner") -> None:
+        if self.st.contract is None:
+            raise PlanError("approve a contract before kicking off builder work; initial planning was left unchanged")
+        super().kickoff(text, origin=origin)
 
     def run(self, *, exchanges: int | None = None) -> int:
         if not self.can_run():
@@ -135,6 +154,9 @@ class ContractEngine(Engine):
         return super().run(exchanges=exchanges)
 
     def step(self) -> int | None:
+        if self.st.contract is None and not self.can_run():
+            self.j.console("No approved contract; refusing to dispatch work.")
+            return EXIT_UNSUPPORTED
         if self.st.phase == "INTERVIEW":
             self.j.console("The planner is waiting for your answers: `agent-bridge say \"<answers>\"`.")
             return EXIT_PAUSED
@@ -234,13 +256,23 @@ class ContractEngine(Engine):
         return self._plan_retry(out.errors or [f"expected {'QUESTIONS or PLAN' if stage == 'interview' else 'PLAN'}, got {out.kind}"])
 
     def _interview(self, out: PlannerOutput, pl: dict[str, Any], *, purpose: str) -> int | None:
-        pl["batches"] = pl.get("batches", 0) + 1
+        rp = self.st.replan if purpose == "decide" else None
+        counter = rp if rp is not None else pl
+        counter["batches"] = counter.get("batches", 0) + 1
+        batch = counter["batches"]
         pl["questions"] = [asdict(q) for q in out.questions]
         pl["interview_for"] = purpose
+        if rp is not None and self._exchange_limit is not None:
+            pl["resume_exchanges"] = max(0, self._exchange_limit - self._replies_this_run)
         text = render_questions(out.questions)
-        atomic_write_text(self.sd.plan / f"questions-{pl['batches']}.md", text + "\n", root=self.sd.repo)
+        atomic_write_text(self.sd.plan / f"questions-{batch}.md", text + "\n", root=self.sd.repo)
         self.st.planning = pl
-        auto = pl.get("auto_approve") or (purpose == "decide" and (self.st.replan or {}).get("auto_approve"))
+        auto = counter.get("auto_approve")
+        if rp is not None and auto and batch > MAX_AUTO_INTERVIEWS:
+            rp["auto_approve"] = False
+            rp.pop("auto_answers", None)
+            auto = False
+            self.j.review("DECIDE AUTOMATIC INTERVIEW LIMIT", f"After {MAX_AUTO_INTERVIEWS} automatic answers, the planner's questions need the owner.")
         if auto:
             if purpose == "decide":
                 self.st.replan["auto_answers"] = True
@@ -265,6 +297,9 @@ class ContractEngine(Engine):
         pause = self.st.pause or {}
         return self.st.phase == "PAUSED" and pause.get("resume") in ("PLANNING", "INTERVIEW") and (self.st.planning or {}).get("stage") != "approved"
 
+    def answer_run_limit(self, default: int | None = None) -> int | None:
+        return (self.st.planning or {}).get("resume_exchanges", default)
+
     def plan_answer(self, text: str) -> None:
         if self.st.phase == "PAUSED":
             self.st.pause = None
@@ -281,6 +316,7 @@ class ContractEngine(Engine):
         else:
             pl["stage"] = "draft"
             self.st.phase = "PLANNING"
+        pl.pop("resume_exchanges", None)
         self.st.planning = pl
         self.save()
         self.j.event("owner_answers", text=answer)
@@ -602,8 +638,17 @@ class ContractEngine(Engine):
 
     # ------------------------------------------------------------------ owner decisions
 
-    def decide(self, doc: Path, *, auto_approve: bool = False) -> None:
-        text = _read(doc)
+    def decide(self, doc: Path, *, auto_approve: bool = False, text: str | None = None) -> None:
+        if self.st.contract is None:
+            raise PlanError("there is no approved contract yet; `agent-bridge approve` first")
+        active = self.st.replan or {}
+        if active.get("source") == "owner" and isinstance(active.get("doc_text"), str):
+            raise PlanError(f"decisions from {active['doc']} are still pending; finish that request before submitting {self.rel(doc)}")
+        if text is None:
+            try:
+                text = doc.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as e:
+                raise PlanError(f"{doc}: cannot read decisions document: {e}") from e
         problems = []
         if not re.search(r"(?m)^#{1,6}\s+D\d+\b", text):
             problems.append("no D-items (headings like '## D1 - ...')")
@@ -616,10 +661,13 @@ class ContractEngine(Engine):
             self.st.wait = None
         if self.st.review:
             self.j.event("review_skipped", reason="owner decisions arrived", exchange=self.st.exchange)
-        self.st.replan = {"source": "owner", "doc": self.rel(doc.resolve()), "attempt": 0, "auto_approve": auto_approve, "answers": []}
+        self.st.replan = {"source": "owner", "doc": self.rel(doc), "doc_text": text, "attempt": 0, "auto_approve": auto_approve, "answers": []}
+        if self.st.phase == "PAUSED":
+            self.st.pause = None
+            unlink(self.sd.repo, self.sd.paused)
         self.st.phase = "REPLANNING"
         self.save()
-        self.j.event("decide", doc=self.rel(doc.resolve()), auto_approve=auto_approve)
+        self.j.event("decide", doc=self.rel(doc), auto_approve=auto_approve)
 
     def handle_inbox_item(self, kind: str, data: dict[str, Any]) -> bool:
         if kind == "approve":
@@ -627,10 +675,9 @@ class ContractEngine(Engine):
                 self.j.console(line)
             return False
         if kind == "decide":
-            try:
-                self.decide(Path(data["doc"]), auto_approve=bool(data.get("auto_approve")))
-            except PlanError as e:
-                self.j.review("DECIDE REFUSED", str(e))
+            if not isinstance(data.get("text"), str):
+                raise PlanError("decide has no captured owner text; submit the document again")
+            self.decide(Path(data["doc"]), auto_approve=bool(data.get("auto_approve")), text=data["text"])
             return False
         return super().handle_inbox_item(kind, data)
 
@@ -713,13 +760,14 @@ class ContractEngine(Engine):
         st = self.st
         rp = st.replan or {}
         source = rp.get("source")
+        if source == "owner" and not isinstance(rp.get("doc_text"), str):
+            return self.pause("plan", "the pending decide has no captured owner text; run `agent-bridge decide <doc>` again")
         if rp.get("fix"):
             blocks = [Block("bridge", prompts.planner_fix(rp["fix"]))]
         elif source == "owner":
-            doc = self.cfg.project.repo / rp["doc"]
             blocks = [
                 Block("bridge", f"The owner ran `agent-bridge decide {rp['doc']}`. Its contents follow, verbatim."),
-                Block("owner", _read(doc), note=f"(verbatim; binding; the contents of {rp['doc']})"),
+                Block("owner", rp["doc_text"], note=f"(verbatim; binding; the contents of {rp['doc']})"),
             ]
             if rp.get("answers"):
                 blocks.append(Block("owner", rp["answers"][-1], note="(verbatim; the owner's answers to your questions)"))
@@ -1043,7 +1091,8 @@ class ContractEngine(Engine):
 
 
 def load_questions(sd_plan: Path) -> str:
-    files = sorted(sd_plan.glob("questions-*.md"))
+    files = sorted((p for p in sd_plan.glob("questions-*.md") if p.stem.removeprefix("questions-").isdigit()),
+                   key=lambda p: int(p.stem.removeprefix("questions-")))
     return files[-1].read_text(encoding="utf-8", errors="replace") if files else ""
 
 

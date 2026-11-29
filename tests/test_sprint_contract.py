@@ -42,3 +42,13 @@ def test_reapprove_requires_explicit_flag_and_reports_builder_drift(repo, clock,
     assert before == (eng.sd.state.read_bytes(), eng.cfg.project.decisions.read_bytes())
     assert run("approve", "--reapprove", "--repo", str(repo)) == 0
     assert not contract.drifted(eng.cfg, State.load(eng.sd.state).contract["hashes"])
+
+
+
+
+def test_decide_auto_approve_stops_after_two_automatic_answers(repo, clock) -> None:
+    eng = adopt(repo, clock, planner=[QUESTIONS] * 4, builder=[], supervisor=[])
+    eng.decide(repo / "owner.md", text=REVIEW, auto_approve=True)
+    assert eng.run() == 3 and eng.st.phase == "INTERVIEW"
+    assert len(eng.backends["planner"].sent) == 3
+    assert "DECIDE AUTOMATIC INTERVIEW LIMIT" in review_log(repo)

@@ -183,7 +183,9 @@ def test_planner_config_limits_under_auto_approve(repo: Path, clock: FakeClock, 
 
 def test_run_refuses_without_a_contract(repo: Path, clock: FakeClock) -> None:
     eng = engine(repo, clock, builder=[], supervisor=[])
-    eng.kickoff("go")
+    with pytest.raises(PlanError, match="approve a contract"):
+        eng.kickoff("go")
+    assert eng.st.phase == "IDLE"
     assert eng.run() == 2
 
 
@@ -375,17 +377,24 @@ def test_decide_while_running_is_queued(repo: Path, clock: FakeClock) -> None:
     decision = change([("docs/OPEN.md", "The owner supplies it.", "The owner supplied it.")], title="D1", kickoff="Do D1.")
     sd = StateDir(repo)
     (repo / "docs").mkdir(exist_ok=True)
-    (repo / "docs/OWNER_REVIEW.md").write_text(REVIEW)
+    doc = repo / "docs/OWNER_REVIEW.md"
+    doc.write_text(REVIEW)
+
+    def enqueue() -> None:
+        sd.inbox_put("decide", {"doc": str(doc), "text": doc.read_text()}, "t")
+        doc.write_text("This copy was edited after the owner submitted it.")
     eng = adopt(
         repo,
         clock,
         planner=[decision],
-        builder=[FakeStep(text="r0", action=lambda: sd.inbox_put("decide", {"doc": str(repo / "docs/OWNER_REVIEW.md")}, "t")), "D1 done"],
+        builder=[FakeStep(text="r0", action=enqueue), "D1 done"],
         supervisor=[DONE],
     )
     eng.kickoff("go")
     eng.run()
     assert "[planner]\nDo D1." in eng.backends["builder"].sent[1]
+    assert REVIEW.strip() in eng.backends["planner"].sent[0]
+    assert "edited after the owner submitted" not in eng.backends["planner"].sent[0]
 
 
 # -- drift and phase boundaries
