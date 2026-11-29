@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass
@@ -33,7 +34,7 @@ def is_wait_line(line: str) -> bool:
     return line.startswith("WAIT UNTIL") or line.startswith("WAIT FOR")
 
 
-def parse_wait_line(line: str, *, now: datetime) -> WaitSpec:
+def parse_wait_line(line: str, *, now: datetime, system_local: bool = False) -> WaitSpec:
     """Parse one normalized directive line. Raises ValueError with a message for the agent."""
     text = line.strip()
     max_seconds = None
@@ -49,7 +50,7 @@ def parse_wait_line(line: str, *, now: datetime) -> WaitSpec:
             raise ValueError("WAIT FOR FILE needs a path")
         return WaitSpec("file", path, max_seconds)
     if m := _UNTIL.match(text):
-        when = _parse_time(m.group(1).strip().strip("'\"`"), now)
+        when = _parse_time(m.group(1).strip().strip("'\"`"), now, system_local=system_local)
         return WaitSpec("until", when.isoformat(timespec="seconds"), max_seconds)
     raise ValueError(f"not a WAIT directive: {line!r} (use WAIT UNTIL <ISO time>, WAIT FOR PID <n> or WAIT FOR FILE <path>)")
 
@@ -64,17 +65,22 @@ def _first_path(text: str) -> str:
     return text.strip().rstrip(",;.")
 
 
-def _parse_time(text: str, now: datetime) -> datetime:
+def _parse_time(text: str, now: datetime, *, system_local: bool) -> datetime:
     try:
         when = datetime.fromisoformat(text.replace(" ", "T", 1) if " " in text and "T" not in text else text)
     except ValueError:
         raise ValueError(f"WAIT UNTIL needs an ISO-8601 time like 2026-10-03T02:41:00+05:30, got {text!r}") from None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=now.tzinfo)
+        # For a real clock, ask the OS for the local offset at the target, not at `now`.
+        when = when.astimezone() if system_local else when.replace(tzinfo=now.tzinfo)
     return when
 
 
 PROC = Path("/proc")
+
+
+class PidProbeError(OSError):
+    """The process identity could not be determined; this is not evidence of exit."""
 
 
 def proc_start(stat: str) -> str | None:
@@ -89,15 +95,27 @@ def pid_start_time(pid: int) -> str | None:
     """When the process started, or None if it is not running. Guards against pid reuse.
 
     Linux reads /proc, because minimal images have no ps; elsewhere ps answers."""
+    if pid <= 0 or pid >= 2**31:
+        return None
     if (PROC / "self" / "stat").exists():
         try:
             return proc_start((PROC / str(pid) / "stat").read_text())
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError) as e:
+            raise PidProbeError(f"cannot read process {pid}: {e}") from e
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise PidProbeError(f"cannot check process {pid}: {e}") from e
+    if out.returncode != 0:
+        try:
+            os.kill(pid, 0)  # Existence only, no signal. ps uses a nonzero exit for a missing pid.
+        except ProcessLookupError:
+            return None
+        except OSError:
+            pass
+        raise PidProbeError(f"ps could not check process {pid} (exit {out.returncode})")
     start = out.stdout.strip()
     return start or None
 
@@ -110,6 +128,7 @@ class ActiveWait:
     source: str  # supervisor | builder
     clamped: bool = False
     pid_start: str | None = None
+    pid_unverified: bool = False
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
@@ -145,7 +164,12 @@ def begin_wait(
             clamped = True
         else:
             deadline = max(target, now)
-    start = pid_start(int(spec.target)) if spec.kind == "pid" else None
+    unknown = False
+    try:
+        start = pid_start(int(spec.target)) if spec.kind == "pid" else None
+    except PidProbeError:
+        start = None
+        unknown = True
     return ActiveWait(
         spec=spec,
         started=now.isoformat(timespec="seconds"),
@@ -153,6 +177,7 @@ def begin_wait(
         source=source,
         clamped=clamped,
         pid_start=start,
+        pid_unverified=unknown,
     )
 
 
@@ -168,13 +193,19 @@ def check_wait(
         if now >= datetime.fromisoformat(spec.target):
             return WaitCheck(True, True, f"the time {spec.target} was reached")
     elif spec.kind == "pid":
-        if wait.pid_start is None:
+        if wait.pid_start is None and not wait.pid_unverified:
             return WaitCheck(True, True, f"process {spec.target} was not running when the wait began")
-        current = pid_start(int(spec.target))
-        if current is None or current != wait.pid_start:
-            return WaitCheck(True, True, f"process {spec.target} exited")
+        try:
+            current = pid_start(int(spec.target))
+        except PidProbeError:
+            pass  # Keep waiting, subject to the existing MAX.
+        else:
+            if current is None or (not wait.pid_unverified and current != wait.pid_start):
+                return WaitCheck(True, True, f"process {spec.target} exited")
+            wait.pid_start, wait.pid_unverified = current, False
     elif spec.kind == "file":
-        path = Path(spec.target)
+        target = re.sub(r"^\$(?:HOME\b|\{HOME\})(?=/|$)", lambda m: str(Path.home()), spec.target)
+        path = Path(target).expanduser() if target == "~" or target.startswith("~/") else Path(target)
         if not path.is_absolute():
             path = repo / path
         if path.exists():

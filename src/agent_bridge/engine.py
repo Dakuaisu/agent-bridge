@@ -40,14 +40,14 @@ from agent_bridge.backends.base import (
     Unsupported,
     select_text,
 )
-from agent_bridge.clock import Clock, iso
+from agent_bridge.clock import Clock, RealClock, iso
 from agent_bridge.config import Config, format_duration
 from agent_bridge.journal import Journal
 from agent_bridge.protocol import Block, SupervisorOutput, parse_builder, parse_supervisor, render
 from agent_bridge.repo import Repo, Snapshot, attribution_problems
 from agent_bridge.safe_write import unlink
 from agent_bridge.statedir import StateDir, atomic_write_json, atomic_write_text, read_json
-from agent_bridge.waits import ActiveWait, begin_wait, check_wait, parse_wait_line, pid_start_time
+from agent_bridge.waits import ActiveWait, PidProbeError, WaitSpec, begin_wait, check_wait, parse_wait_line, pid_start_time
 
 REPORT_CHARS = 24_000
 EXIT_OK, EXIT_UNSUPPORTED, EXIT_PAUSED = 0, 2, 3
@@ -437,7 +437,12 @@ class Engine:
             unlink(self.sd.repo, self.sd.agent_pid)
             return
         try:
-            atomic_write_json(self.sd.agent_pid, {"pid": proc.pid, "start": self.pid_start(proc.pid), "at": iso(self.now())}, root=self.sd.repo)
+            info = {"pid": proc.pid, "at": iso(self.now())}
+            try:
+                info["start"] = self.pid_start(proc.pid)
+            except PidProbeError:
+                info["probe_failed"] = True
+            atomic_write_json(self.sd.agent_pid, info, root=self.sd.repo)
         except OSError:
             pass
 
@@ -448,7 +453,9 @@ class Engine:
         except (OSError, ValueError):
             info = None
         pid, start = (info.get("pid"), info.get("start")) if isinstance(info, dict) else (None, None)
-        if isinstance(pid, int) and start and self.pid_start(pid) == start:
+        if type(pid) is int and pid > 0 and info.get("probe_failed") and self.pid_start(pid) is not None:
+            raise PidProbeError(f"cannot confirm whether pid {pid} is the leftover agent")
+        if type(pid) is int and pid > 0 and start and self.pid_start(pid) == start:
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
                     os.killpg(pid, sig)
@@ -601,7 +608,7 @@ class Engine:
         self._audit_builder(reply, before, after)
         outside = self._outside_repo(reply)
         notes = self._wrote_elsewhere(reply, before, after) + self.after_builder_audit(before, after)
-        signals = parse_builder(reply.text, now=self.now(), phase_pattern=cfg.rotation.phase_complete_pattern)
+        signals = parse_builder(reply.text, now=self.now(), phase_pattern=cfg.rotation.phase_complete_pattern, system_local=isinstance(self.clock, RealClock))
         changed = before.fingerprint() != after.fingerprint()
         st.counters["unchanged"] = 0 if changed else st.counters.get("unchanged", 0) + 1
         if reply.context_tokens and reply.context_tokens >= cfg.rotation.builder_max_context_tokens:
@@ -612,6 +619,7 @@ class Engine:
             "duration_s": (self.now() - started).total_seconds(),
             "changed": changed,
             "wait": signals.wait.describe() if signals.wait else None,
+            "wait_spec": asdict(signals.wait) if signals.wait else None,
             "wait_error": signals.wait_error,
             "decisions": signals.decisions_needed,
             "phase_claims": signals.phase_claims,
@@ -980,7 +988,7 @@ class Engine:
             self._check_models("supervisor", reply)
             text = select_text(reply, ("REPLY:", "PROJECT COMPLETE"))
             self.j.transcript(f"EXCHANGE {n} | supervisor reply", reply.text)
-            out = parse_supervisor(text, now=self.now())
+            out = parse_supervisor(text, now=self.now(), system_local=isinstance(self.clock, RealClock))
             if not text.strip():
                 nudge = "empty"
             elif out.near_misses and not out.complete:
@@ -999,7 +1007,7 @@ class Engine:
             self.save()
             message = render([Block("bridge", self._nudge_text(nudge, out))])
             self.j.transcript(f"EXCHANGE {n} | to supervisor (nudge: {nudge})", message)
-        return self._malformed("repeated", parse_supervisor(text, now=self.now()))
+        return self._malformed("repeated", parse_supervisor(text, now=self.now(), system_local=isinstance(self.clock, RealClock)))
 
     def _nudge_text(self, nudge: str, out: SupervisorOutput) -> str:
         fixed = {"empty": prompts.EMPTY_NUDGE, "no_reply": prompts.NO_REPLY_NUDGE, "no_scope": prompts.NO_SCOPE_NUDGE}
@@ -1098,8 +1106,9 @@ class Engine:
         spec = out.wait
         if spec is None and review.get("wait") and not out.no_wait:
             try:
-                spec = parse_wait_line(review["wait"], now=self.now())
-            except ValueError:
+                saved = review.get("wait_spec")
+                spec = WaitSpec(**saved) if saved else parse_wait_line(review["wait"], now=self.now(), system_local=isinstance(self.clock, RealClock))
+            except (TypeError, ValueError):
                 spec = None
         if spec is not None:
             return self._begin_wait(spec, "supervisor" if out.wait else "builder", pending)
@@ -1175,7 +1184,11 @@ class Engine:
                 note = prompts.wait_interrupted_note(spec)
                 outcome = "interrupted by an owner message"
                 break
+            unknown_pid = active.pid_unverified
             result = check_wait(active, now=self.now(), repo=self.cfg.project.repo, pid_start=self.pid_start)
+            if unknown_pid and not active.pid_unverified:
+                st.wait["active"] = active.to_json()
+                self.save()
             if result.done:
                 note = prompts.wait_over_note(spec, result.detail, result.met)
                 outcome = result.detail

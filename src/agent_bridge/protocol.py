@@ -125,7 +125,7 @@ def _sentinel_problem(n: str) -> str:
     )
 
 
-def parse_supervisor(raw: str, *, now: datetime) -> SupervisorOutput:
+def parse_supervisor(raw: str, *, now: datetime, system_local: bool = False) -> SupervisorOutput:
     out = SupervisorOutput(raw=raw)
     lines = raw.splitlines()
     split = next((i for i, ln in enumerate(lines) if normalize(ln).startswith("REPLY:")), None)
@@ -172,7 +172,7 @@ def parse_supervisor(raw: str, *, now: datetime) -> SupervisorOutput:
             out.phase_complete = v or None
         elif is_wait_line(n):
             try:
-                spec = parse_wait_line(n, now=now)
+                spec = parse_wait_line(n, now=now, system_local=system_local)
             except ValueError as e:
                 out.warnings.append(str(e))
                 continue
@@ -399,14 +399,14 @@ class BuilderSignals:
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 
 
-def parse_builder(text: str, *, now: datetime, phase_pattern: re.Pattern[str]) -> BuilderSignals:
+def parse_builder(text: str, *, now: datetime, phase_pattern: re.Pattern[str], system_local: bool = False) -> BuilderSignals:
     sig = BuilderSignals()
     lines = text.splitlines()
     for line in lines:
         n = normalize(line)
         if is_wait_line(n):
             try:
-                sig.wait = parse_wait_line(n, now=now)
+                sig.wait = parse_wait_line(n, now=now, system_local=system_local)
                 sig.wait_error = None
             except ValueError as e:
                 sig.wait_error = str(e)

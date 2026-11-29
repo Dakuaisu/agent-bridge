@@ -39,6 +39,15 @@ def test_retried_supervisor_review_keeps_audit_notes_once(repo, clock, failure, 
     assert resend.count(notice) == 1
 
 
+@pytest.mark.parametrize("filename", ["result - final.csv", "result, final.csv", "result; final.csv", "result (final)"])
+def test_builder_wait_keeps_its_structured_path_after_review(repo, clock, filename) -> None:
+    eng = make_engine(repo, clock, builder=[f'WAIT FOR FILE "{filename}" MAX 3m'], supervisor=[ok("continue on arrival")])
+    eng.kickoff("go")
+    eng.step()
+    eng.step()
+    assert ActiveWait.from_json(State.load(eng.sd.state).wait["active"]).spec == WaitSpec("file", filename, 180)
+
+
 @pytest.mark.parametrize("bad", [b"{", b"[]", b"\xff"])
 def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> None:
     eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
@@ -83,6 +92,46 @@ def test_sandbox_preflight_names_git_metadata_outside_its_roots(repo, clock, mon
 def test_recent_clock_reset_is_not_tomorrow() -> None:
     now = datetime(2026, 11, 29, 21, 42, 5, tzinfo=timezone(timedelta(hours=5, minutes=30)))
     assert parse_reset("You've hit your session limit · resets 9:40pm (Asia/Calcutta)", now) == now
+
+
+@pytest.mark.parametrize("prefix", ["~", "$HOME", "${HOME}"])
+def test_file_wait_expands_home(tmp_path, monkeypatch, prefix) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "ready").touch()
+    now = datetime.now(timezone.utc)
+    wait = begin_wait(WaitSpec("file", f"{prefix}/ready"), now=now, source="builder", wait_max=60)
+    assert check_wait(wait, now=now, repo=tmp_path / "repo").met
+
+
+def test_offset_free_wait_uses_offset_at_target(monkeypatch) -> None:
+    zone = ZoneInfo("America/New_York")
+    before = datetime(2026, 3, 7, 18, 0, tzinfo=zone)
+    assert parse_wait_line("WAIT UNTIL 2026-03-08T12:00:00", now=before).target == "2026-03-08T12:00:00-04:00"
+    # On platforms with tzset, exercise the same system-local conversion used by the real engine.
+    import time
+
+    if hasattr(time, "tzset"):
+        try:
+            with monkeypatch.context() as patch:
+                patch.setenv("TZ", "America/New_York")
+                time.tzset()
+                assert parse_wait_line("WAIT UNTIL 2026-03-08T12:00:00", now=before, system_local=True).target == "2026-03-08T12:00:00-04:00"
+        finally:
+            time.tzset()
+
+
+def test_unavailable_pid_probe_does_not_report_exit_or_resend(repo, clock, monkeypatch) -> None:
+    monkeypatch.setattr(waits, "PROC", repo / "no-proc")
+    monkeypatch.setattr(waits.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 10)))
+    now = clock.now()
+    active = begin_wait(WaitSpec("pid", "123"), now=now, source="builder", wait_max=60, pid_start=lambda _: "old")
+    assert not check_wait(active, now=now, repo=repo).done
+    assert check_wait(active, now=now, repo=repo, pid_start=lambda _: "new").met
+    eng = make_engine(repo, clock, builder=[], supervisor=[], pid_start=waits.pid_start_time)
+    atomic_write_json(eng.sd.agent_pid, {"pid": 123, "start": "old"})
+    eng.kickoff("go")
+    assert eng.run() == 3 and eng.st.pause["reason"] == "leftover agent"
+    assert eng.sd.agent_pid.exists() and not eng.backends["builder"].sent
 
 
 def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
