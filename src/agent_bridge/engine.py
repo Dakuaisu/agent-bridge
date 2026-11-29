@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -19,8 +18,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from agent_bridge import prompts
+from agent_bridge import prompts, shell_audit
 from agent_bridge.backends.base import (
+    FILE_WRITE_TOOLS,
+    OPENCODE_READ_TOOLS,
+    SHELL_TOOLS,
     AuthFailed,
     Backend,
     BillingFailed,
@@ -59,30 +61,17 @@ IDLE_SLEEP_START, IDLE_SLEEP_MAX = 1800, 7200
 SLEEP_STEP, WAIT_POLL = 5.0, 5.0
 
 DEFAULT_DANGER = [
-    (re.compile(r"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|\s-f\b)"), "force push"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b"), "git reset --hard"),
     (re.compile(r"\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)[a-zA-Z]*\s+(?:/|~|\$HOME)"), "rm -rf on an absolute or home path"),
     (re.compile(r"(?i)\bdrop\s+(?:table|database|schema)\b"), "DROP TABLE / DATABASE"),
     (re.compile(r"(?i)co-authored-by"), "Co-Authored-By in a command"),
     (re.compile(r"\bagent-bridge\s+(?:approve|decide|engines|init|new|pin|say|stop)\b"), "an owner command"),
 ]
-PUSH = re.compile(r"\bgit\s+push\b")
-SHELL_TOOLS = {"bash", "shell"}
-FILE_WRITE_TOOLS = {"write", "edit", "multiedit", "patch", "apply_patch", "notebookedit"}
 OUTSIDE_PATH = re.compile(r"(?<![\w.~-])(/[^\s'\";|&()<>`]+)")
-GIT_WRITES = {"commit", "add", "reset", "checkout", "switch", "push", "rm", "mv", "merge", "rebase", "stash", "clean", "restore", "tag", "cherry-pick", "revert", "am", "apply"}
-WRITES_EVERY_ARG = {"rm", "rmdir", "touch", "mkdir", "truncate", "tee"}
-WRITES_LAST_ARG = {"cp", "mv", "ln", "install"}
-COMMAND_PREFIXES = {"sudo", "nohup", "time", "command", "exec", "env"}
-SHELL_PUNCTUATION = "();<>|&\n"
-# Only for a command shlex cannot parse.
+# Only for a command the audit lexer cannot parse.
 SHELL_WRITE = re.compile(
-    r"\bgit\s+(?:-C\s+\S+\s+)?(?:" + "|".join(sorted(GIT_WRITES)) + r")\b"
+    r"\bgit\s+(?:-C\s+\S+\s+)?(?:" + "|".join(sorted(shell_audit.GIT_WRITES)) + r")\b"
     r"|\b(?:rm|mv|cp|touch|mkdir|tee|truncate|ln)\s|\bsed\s+-i|>{1,2}\s*/(?!dev/)"
 )
-
-
-GIT_COMMIT = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?commit\b")
 
 
 def _expand_home(text: str, home: str) -> str:
@@ -98,124 +87,14 @@ def _mask_repo(text: str, variants: list[str]) -> str:
 
 
 def _shell_write_targets(command: str, repo: str, home: str) -> list[str] | None:
-    """Where a shell command writes, resolved from the folder each part runs in (after cd and git -C).
-
-    Redirect targets other than /dev/*, the files of rm, touch, mkdir, tee, truncate and sed -i, the destination of
-    cp, mv and ln, dd's of=, and the folder a writing git subcommand works in. None if the command cannot be parsed."""
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return None
-    cwd: str | None = repo
-    targets: list[str] = []
-
-    def resolve(path: str, base: str | None) -> str | None:
-        path = home + path[1:] if path == "~" or path.startswith("~/") else path
-        path = re.sub(r"\$\{HOME\}|\$HOME\b", lambda m: home, path)
-        if "$" in path or "`" in path:
-            return None
-        if os.path.isabs(path):
-            return os.path.normpath(path)
-        return os.path.normpath(os.path.join(base, path)) if base else None
-
-    def add(path: str, base: str | None) -> None:
-        if (resolved := resolve(path, base)) is not None:
-            targets.append(resolved)
-
-    def run(words: list[str]) -> None:
-        nonlocal cwd
-        while words and (re.match(r"^\w+=", words[0]) or words[0] in COMMAND_PREFIXES):
-            words = words[1:]
-        if not words:
-            return
-        cmd, args = os.path.basename(words[0]), words[1:]
-        paths = [a for a in args if a and not a.startswith("-")]
-        if cmd in ("cd", "pushd"):
-            cwd = resolve(paths[0], cwd) if paths else home
-        elif cmd == "git":
-            where, i = cwd, 0
-            while i < len(args) and args[i].startswith("-"):
-                if args[i] == "-C" and i + 1 < len(args):
-                    where = resolve(args[i + 1], where)
-                i += 2 if args[i] in ("-C", "-c") else 1
-            if i < len(args) and args[i] in GIT_WRITES and where is not None:
-                targets.append(where)
-        elif cmd in WRITES_EVERY_ARG:
-            for path in paths:
-                add(path, cwd)
-        elif cmd in WRITES_LAST_ARG and len(paths) >= 2:
-            add(paths[-1], cwd)
-        elif cmd == "sed" and any(a.startswith(("-i", "--in-place")) for a in args):
-            files, skip, script_given = [], False, False
-            for a in args:
-                if skip:
-                    skip = False
-                elif a in ("-e", "-f", "--expression", "--file"):
-                    skip = script_given = True
-                elif a and not a.startswith("-"):
-                    files.append(a)
-            for path in files if script_given else files[1:]:
-                add(path, cwd)
-        elif cmd == "dd":
-            for a in args:
-                if a.startswith("of="):
-                    add(a[3:], cwd)
-
-    words: list[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if not tok or set(tok) - set(SHELL_PUNCTUATION):
-            words.append(tok)
-        elif ">" in tok:
-            target = tokens[i + 1] if i + 1 < len(tokens) else ""
-            fd_copy = tok.endswith("&") and (target.isdigit() or target == "-")
-            if target and not fd_copy and not target.startswith("/dev/"):
-                add(target, cwd)
-            i += 1
-        elif "<" in tok:
-            i += 1
-        else:
-            run(words)
-            words = []
-        i += 1
-    run(words)
-    return targets
+    tokens = shell_audit.tokenize(command)
+    return shell_audit.locations(tokens, repo, home)[0] if tokens is not None else None
 
 
-def _shell_dirs(command: str, repo: str, home: str) -> list[str]:
-    """The folders a shell command works in: each cd target and git -C path, followed from the repo."""
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        tokens = command.split()
-    cwd, out, i = repo, [], 0
-
-    def resolve(target: str) -> str:
-        target = home + target[1:] if target == "~" or target.startswith("~/") else target
-        target = re.sub(r"\$\{HOME\}|\$HOME\b", lambda m: home, target)
-        return os.path.normpath(os.path.join(cwd, target))
-
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "cd" and i + 1 < len(tokens):
-            target = tokens[i + 1]
-            if target == "-" or "`" in target or re.search(r"\$(?!\{?HOME\b)", target):
-                break
-            cwd = resolve(target)
-            out.append(cwd)
-            i += 2
-            continue
-        if tok == "git" and i + 2 < len(tokens) and tokens[i + 1] == "-C":
-            if "$" not in tokens[i + 2] or re.search(r"\$\{?HOME\b", tokens[i + 2]):
-                out.append(resolve(tokens[i + 2]))
-            i += 3
-            continue
-        i += 1
-    return out
+def _excerpt(text: str, anchor: int = 0, *, limit: int = 500) -> str:
+    start = min(max(0, anchor - 100), max(0, len(text) - limit + 2))
+    end = start + limit - 2
+    return text if len(text) <= limit else ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
 class FatalError(Exception):
@@ -765,10 +644,16 @@ class Engine:
     def _wrote_elsewhere(self, reply: Reply, before: Snapshot, after: Snapshot) -> list[str]:
         """The L22 signature: the builder wrote or committed, yet this repo did not change."""
         notes = []
-        commits = [
-            c for c in reply.tool_calls if c.name.lower() in SHELL_TOOLS and GIT_COMMIT.search(c.summary) and "--dry-run" not in c.summary
-        ]
-        if commits and before.head == after.head:
+        def tried_commit() -> bool:
+            for call in reply.tool_calls:
+                if call.name.lower() in SHELL_TOOLS:
+                    tokens = shell_audit.tokenize(call.command if call.command is not None else call.summary)
+                    if any(sub.value == "commit" and not any(t.value == "--dry-run" for t in shell_audit.option_args(args))
+                           for sub, args in shell_audit.commands(tokens or [])):
+                        return True
+            return False
+
+        if before.head == after.head and tried_commit():
             notes.append(
                 "The builder ran `git commit`, but this repo's HEAD did not move: the commit failed, or it went to another "
                 "repository. Check before accepting the report."
@@ -848,20 +733,35 @@ class Engine:
         writes, reads = [], []
         for call in reply.tool_calls:
             name = call.name.lower()
-            text = _mask_repo(_expand_home(call.summary, home), variants)
-            found = [p for p in OUTSIDE_PATH.findall(text) if outside(p)]
+            audit_text = call.command if name in SHELL_TOOLS and call.command is not None else call.summary
+            def find_paths(text: str) -> list[str]:
+                expanded = _mask_repo(_expand_home(text, home), variants)
+                return [p for p in OUTSIDE_PATH.findall(expanded) if outside(p)]
+
             if name in SHELL_TOOLS:
-                found += [d for d in _shell_dirs(call.summary, repo, home) if outside(d)]
-                targets = _shell_write_targets(call.summary, repo, home)
-                if targets is None:
-                    mutating = bool(found) and bool(SHELL_WRITE.search(call.summary))
+                tokens = shell_audit.tokenize(audit_text)
+                if tokens is None:
+                    found = find_paths(audit_text)
+                    targets = found if SHELL_WRITE.search(audit_text) else []
                 else:
-                    mutating = any(outside(t) for t in targets)
+                    targets, dirs = shell_audit.locations(tokens, repo, home)
+                    found = [d for d in dirs if outside(d)]
+                    for token in tokens:
+                        if not token.operator:
+                            found.extend(find_paths(token.value))
+                    targets = [t for t in targets if outside(t)]
             else:
-                mutating = bool(found) and name in FILE_WRITE_TOOLS
-            if not (found or mutating):
-                continue
-            (writes if mutating else reads).append(f"{call.name}: {call.summary[:200]}")
+                found = [path for p in call.paths if (path := shell_audit.resolve_path(p, repo, home)) and outside(path)] if call.paths else find_paths(audit_text)
+                targets = found if name in FILE_WRITE_TOOLS else []
+            if targets:
+                path = os.path.realpath(targets[0])
+                path = path if len(path) <= 300 else path[:149] + "…" + path[-150:]
+                others = len(set(targets)) - 1
+                writes.append(f"{call.name}: {path}" + (f" (+{others} other outside target(s))" if others else ""))
+            elif found:
+                reads.append(f"{call.name}: {call.summary[:200]}")
+        if len(writes) > 12:
+            writes = [*writes[:12], f"… {len(writes) - 12} further write call(s)"]
         if reads:
             self.j.review(f"BUILDER READ OUTSIDE THE REPO at exchange {self.st.exchange}", "\n".join(reads))
         if writes:
@@ -874,14 +774,20 @@ class Engine:
 
     def _audit_builder(self, reply: Reply, before: Snapshot, after: Snapshot) -> None:
         patterns = list(DEFAULT_DANGER) + [(p, "safety.danger_commands") for p in self.cfg.safety.danger_commands]
-        if self.cfg.git_push == "never":
-            patterns.append((PUSH, "git push while git.push = never"))
         for call in reply.tool_calls:
             if call.name.lower() not in SHELL_TOOLS:
                 continue
+            text = call.command if call.command is not None else call.summary
+            tokens = shell_audit.tokenize(text)
+            hits: dict[str, int] = {}
+            if tokens is not None:
+                for label, anchor in shell_audit.danger(tokens, no_push=self.cfg.git_push == "never"):
+                    hits.setdefault(label, anchor)
             for pattern, label in patterns:
-                if pattern.search(call.summary):
-                    self.j.review(f"DANGER COMMAND ({label}) at exchange {self.st.exchange}", call.summary)
+                if (match := pattern.search(text)) and label not in hits:
+                    hits[label] = match.start()
+            for label, anchor in hits.items():
+                self.j.review(f"DANGER COMMAND ({label}) at exchange {self.st.exchange}", _excerpt(text, anchor))
         _, email = self.repo.local_identity()
         for commit in self.repo.new_commits(before.head, after.head):
             problems = attribution_problems(commit)
@@ -1114,7 +1020,8 @@ class Engine:
                 f"REPO CHANGED DURING {role.upper()} TURN (session {reply.session_id}, exchange {self.st.exchange})",
                 "\n".join(paths) + "\n(Before-and-after snapshots do not identify who made the changes.)",
             )
-        writes = [c for c in reply.tool_calls if c.mutating]
+        opencode = self.backends[role].engine == "opencode"
+        writes = [c for c in reply.tool_calls if c.mutating or (opencode and c.name.lower() not in OPENCODE_READ_TOOLS)]
         if writes:
             self.j.review(
                 f"{role.upper()} USED WRITE TOOLS (session {reply.session_id}, exchange {self.st.exchange})",

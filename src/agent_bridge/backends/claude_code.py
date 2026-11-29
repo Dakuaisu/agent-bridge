@@ -384,7 +384,8 @@ class _StreamParser:
                     texts.append(block["text"])
                     self.on_event(Event("text", block["text"]))
                 elif block.get("type") == "tool_use":
-                    call = ToolCall(block.get("name", "?"), tool_summary(block.get("name", ""), block.get("input") or {}))
+                    data_in = block.get("input") or {}
+                    call = ToolCall.from_input(block.get("name", "?"), tool_summary(block.get("name", ""), data_in), data_in)
                     self.tools.append(call)
                     self.on_event(Event("tool", call.summary, tool=("subagent " if subagent else "") + call.name))
             if texts:

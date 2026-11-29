@@ -76,6 +76,42 @@ def test_silent_opencode_session_is_correlated_aborted_and_reused(make, tmp_path
     assert "--title" not in launches[1] and launches[1][launches[1].index("--session") + 1] == SES
 
 
+def test_opencode_keeps_child_tools_and_discards_child_text_and_context(make, tmp_path, monkeypatch, clock) -> None:
+    path = tmp_path / "opencode.db"
+    home = tmp_path
+    monkeypatch.setenv("HOME", str(home))
+    backend = make(db=opencode.OpencodeDB(path))
+    status, _ = local_server(backend, monkeypatch)
+    backend.resume(SES)
+    child = "ses_child"
+    target = home / "sibling" / "notes.md"
+    part = {"type": "tool", "tool": "write", "id": "db-only", "state": {"input": {"filePath": str(target)}, "status": "completed"}}
+    streamed = {"type": "tool", "tool": "bash", "id": "streamed", "state": {"input": {"command": "true"}, "status": "completed"}}
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE session (id TEXT, parent_id TEXT)")
+        conn.execute("INSERT INTO session VALUES (?, ?)", (child, SES))
+        conn.execute("CREATE TABLE part (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)")
+        conn.executemany("INSERT INTO part VALUES (?, ?, ?, ?)", [(p["id"], child, int(time.time() * 1000) + 1000, json.dumps(p)) for p in (part, streamed)])
+
+    def stream(cmd, *, on_line, **kw):
+        for event in (
+            {**ev("text", text="child prose"), "sessionID": child},
+            {**ev("step_finish", tokens={"input": 999}), "sessionID": child},
+            {**ev("tool_use", **streamed), "sessionID": child},
+            ev("text", text="parent report"), ev("step_finish", tokens={"input": 12}),
+        ):
+            on_line(json.dumps(event))
+        return StreamResult(0, "")
+
+    monkeypatch.setattr(opencode, "run_streaming", stream)
+    reply, events, _ = send(backend)
+    assert reply.text == "parent report" and reply.steps == ["parent report"] and reply.context_tokens == 12
+    assert [t.name for t in reply.tool_calls] == ["bash", "write"]
+    assert [e.tool for e in events if e.kind == "tool"] == ["subagent bash", "subagent write"]
+    eng = make_engine(backend.repo, clock, builder=[], supervisor=[])
+    assert eng._outside_repo(reply) == [f"write: {target}"]
+
+
 def test_missing_claude_adapter_session_rotates_without_backoff(setup, clock) -> None:
     make_claude, tmp = setup
     backend = make_claude("builder")

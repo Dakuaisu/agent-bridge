@@ -156,13 +156,38 @@ class OpencodeDB:
                 rows = conn.execute(
                     f"SELECT id FROM session WHERE parent_id IN ({','.join('?' * len(frontier))})", frontier
                 ).fetchall()
-                frontier = [r[0] for r in rows if r[0] and r[0] not in found]
+                frontier = [r[0] for r in rows if r[0] and r[0] != session_id and r[0] not in found][:500 - len(found)]
                 found.update(frontier)
         except sqlite3.Error:
             return found
         finally:
             conn.close()
         return found
+
+    def child_tool_parts(self, session_id: str, since_ms: int) -> list[tuple[str, dict[str, Any]]]:
+        children = self.descendants(session_id)
+        if not children or (conn := self._connect()) is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT session_id, id, data FROM part WHERE time_created >= ? "
+                f"AND session_id IN ({','.join('?' * len(children))}) "
+                "AND json_extract(data, '$.type') = 'tool' ORDER BY time_created, id",
+                (since_ms, *children),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+        parts = []
+        for sid, ident, raw in rows:
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict):
+                parts.append((sid, {**data, "id": ident}))
+        return parts
 
     def served_models(self, session_id: str, since_ms: int) -> set[str]:
         if not SESSION_ID.match(session_id):
@@ -523,6 +548,8 @@ class OpencodeBackend(Backend):
             if raw:
                 raw.close()
         served = self.db.served_models(self._session_id or "", started_ms) or parser.models
+        for sid, part in self.db.child_tool_parts(self._session_id or "", started_ms):
+            parser.tool(part, sid, child=True, from_db=True)
         return Reply(
             text=text,
             session_id=self._session_id or "",
@@ -594,6 +621,7 @@ class _EventParser:
         self.session_id = session_id
         self._steps: list[list[str]] = [[]]
         self.tools: list[ToolCall] = []
+        self._tool_ids: set[tuple[str, str]] = set()
         self.errors: list[str] = []
         self.models: set[str] = set()
         self.context_tokens: int | None = None
@@ -605,6 +633,22 @@ class _EventParser:
 
     def all_text(self) -> str:
         return "\n".join(self.steps())
+
+    def tool(self, part: dict[str, Any], sid: str, *, child: bool, from_db: bool = False) -> None:
+        state = part.get("state") or {}
+        if not isinstance(state, dict):
+            return
+        data_in = state.get("input") or {}
+        if not isinstance(data_in, dict):
+            return
+        summary = next((str(data_in[k]) for k in ("command", "tmux_command", "filePath", "path", "pattern", "url") if k in data_in), json.dumps(data_in)[:300])
+        call = ToolCall.from_input(str(part.get("tool", "?")), summary[:500], data_in, ok=state.get("status") == "completed")
+        ids = {(sid, part[k]) for k in ("id", "callID") if isinstance(part.get(k), str)}
+        if ids & self._tool_ids or (from_db and not part.get("callID") and call in self.tools):
+            return
+        self._tool_ids.update(ids)
+        self.tools.append(call)
+        self.on_event(Event("tool", call.summary, tool=("subagent " if child else "") + call.name))
 
     def feed(self, line: str) -> None:
         try:
@@ -620,6 +664,14 @@ class _EventParser:
             self.session_id = sid
         kind = data.get("type")
         part = data.get("part") or {}
+        if not isinstance(part, dict):
+            return
+        child = bool(sid and self.session_id and sid != self.session_id)
+        if kind == "tool_use":
+            self.tool(part, sid or self.session_id or "", child=child)
+            return
+        if child:
+            return
         if kind == "step_start":
             self._steps.append([])
         elif kind == "text":
@@ -627,13 +679,6 @@ class _EventParser:
             self._steps[-1].append(text)
             if text.strip():
                 self.on_event(Event("text", text))
-        elif kind == "tool_use":
-            state = part.get("state") or {}
-            data_in = state.get("input") or {}
-            summary = next((str(data_in[k]) for k in ("command", "filePath", "path", "pattern", "url") if k in data_in), json.dumps(data_in)[:300])
-            call = ToolCall(str(part.get("tool", "?")), summary[:500], ok=state.get("status") == "completed")
-            self.tools.append(call)
-            self.on_event(Event("tool", call.summary, tool=call.name))
         elif kind == "step_finish":
             tokens = part.get("tokens") or {}
             cache = tokens.get("cache") or {}

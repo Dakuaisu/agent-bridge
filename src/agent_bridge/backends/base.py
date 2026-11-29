@@ -16,7 +16,14 @@ from agent_bridge.waits import is_wait_line
 READ_ONLY_ENFORCED = "enforced: --tools Read,Grep,Glob"
 READ_ONLY_BY_INSTRUCTION = "read-only by instruction only"
 
-MUTATING_TOOLS = {"write", "edit", "multiedit", "patch", "bash", "notebookedit", "task", "shell", "apply_patch"}
+SHELL_TOOLS = {"bash", "shell", "interactive_bash"}
+FILE_WRITE_TOOLS = {"write", "edit", "multiedit", "patch", "apply_patch", "notebookedit", "lsp_rename"}
+MUTATING_TOOLS = SHELL_TOOLS | FILE_WRITE_TOOLS | {"task"}
+OPENCODE_READ_TOOLS = {
+    "read", "grep", "glob", "list", "webfetch", "websearch", "lsp_diagnostics", "lsp_goto_definition",
+    "lsp_find_references", "lsp_symbols", "lsp_prepare_rename",
+}
+_PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", re.MULTILINE)
 
 
 class BackendError(Exception):
@@ -113,6 +120,19 @@ class ToolCall:
     name: str
     summary: str = ""
     ok: bool = True
+    command: str | None = field(default=None, repr=False)
+    paths: tuple[str, ...] = field(default=(), repr=False)
+
+    @classmethod
+    def from_input(cls, name: str, summary: str, data: dict[str, Any], *, ok: bool = True) -> ToolCall:
+        tool = name.lower()
+        command = next((data[k] for k in ("command", "tmux_command") if isinstance(data.get(k), str)), None)
+        paths = [data[k] for k in ("filePath", "path", "file_path", "notebook_path") if isinstance(data.get(k), str)]
+        if tool in {"patch", "apply_patch"}:
+            for key in ("patchText", "patch", "diff", "text"):
+                if isinstance(data.get(key), str):
+                    paths.extend(m[1].rstrip("\r") for m in _PATCH_FILE.finditer(data[key]))
+        return cls(name, summary, ok, command, tuple(dict.fromkeys(paths)))
 
     @property
     def mutating(self) -> bool:

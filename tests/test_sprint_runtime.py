@@ -20,6 +20,14 @@ from harness import DONE, make_engine, ok, review_log
 from test_audit import adopt
 
 
+def test_heredoc_notes_do_not_pause_an_exchange(repo, clock) -> None:
+    tool = ToolCall("bash", command="cat > notes.md <<'EOF'\nExample: use this command\nmkdir ~/example\nEOF")
+    eng = make_engine(repo, clock, builder=[FakeStep(text="notes written", tool_calls=[tool])], supervisor=[DONE])
+    eng.kickoff("go")
+    assert eng.run() == 0 and eng.st.phase == "COMPLETE"
+    assert "OUTSIDE THE REPO" not in review_log(repo)
+
+
 @pytest.mark.parametrize("bad", [b"{", b"[]", b"\xff"])
 def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> None:
     eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
