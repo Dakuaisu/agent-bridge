@@ -75,6 +75,12 @@ def test_edit_of_invalid_utf8_prd_becomes_a_named_planner_check(repo, clock) -> 
     assert eng.cfg.project.prd.read_bytes().endswith(b"\xff")
 
 
+def test_run_pauses_after_repeated_refusal_to_replan_paused_phase(repo, clock) -> None:
+    eng = adopt(repo, clock, planner=[], builder=["stable"], supervisor=[replan()] * 4)
+    eng.st.blocked["phases"]["phase 1"] = "needs owner"
+    eng.kickoff("go")
+    assert eng.run() == 3 and eng.st.pause["reason"] == "re-plan refused"
+    assert len(eng.backends["supervisor"].sent) == 3 and not eng.backends["planner"].sent
 
 
 def test_decide_auto_approve_stops_after_two_automatic_answers(repo, clock) -> None:

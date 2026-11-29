@@ -1302,6 +1302,12 @@ class Engine:
         seconds = min(start * 2 ** max(0, n - 1), cap)
         return self._sleep_until(self.now() + timedelta(seconds=seconds), f"{role}: {reason}; retry in {format_duration(seconds)}", resume=self.st.phase)
 
+    def _review_retry_note(self, note: str) -> None:
+        if self.st.review is not None:
+            notes = self.st.review.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
+
     def _turn_failed(self, role: str, e: BackendError) -> int | None:
         st = self.st
         kind = type(e).__name__
@@ -1327,8 +1333,8 @@ class Engine:
         if isinstance(e, Cancelled):
             if pending is not None:
                 set_note(pending, "resume", "The owner stopped the bridge (stop --now) during your previous turn, and the bridge aborted it. Check git status and git log before continuing; do not redo committed work.")
-            elif st.review is not None:
-                st.review["notes"] = ["The owner stopped the bridge (stop --now) during your previous turn; review the report below again."]
+            elif role == "supervisor":
+                self._review_retry_note("The owner stopped the bridge (stop --now) during your previous turn; review the report below again.")
             self.save()
             return None
         if isinstance(e, (SessionLimit, RateLimited)):
@@ -1360,13 +1366,13 @@ class Engine:
             return self._backoff(role, f"timed out: {e}")
         if isinstance(e, QuestionAsked):
             n = self._bump(f"questions_{role}")
+            if role == "supervisor":
+                self._review_retry_note("Your previous turn called an interactive question tool; nobody can answer it, so the bridge rejected it and aborted the turn. Never use it: decide, or put the question in your REPLY.")
             if n >= MAX_QUESTIONS:
                 return self.pause("question tool", f"{role}: called an interactive question tool {n} times in a row: {e.questions}")
             self.j.review(f"QUESTION TOOL ABORTED ({role}, {n} in a row)", "\n".join(e.questions))
             if pending is not None:
                 set_note(pending, "question", prompts.question_note(e.questions))
-            elif st.review is not None:
-                st.review["notes"] = ["Your previous turn called an interactive question tool; nobody can answer it, so the bridge rejected it and aborted the turn. Never use it: decide, or put the question in your REPLY."]
             self.save()
             return None
         n = self._bump(f"errors_{role}")

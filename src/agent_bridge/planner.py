@@ -720,6 +720,12 @@ class ContractEngine(Engine):
                 "unblocked work, use WAIT, or end at the owner-blocked boundary."
             )
             self.j.event("replan_refused", phase=label, reason=st.blocked["phases"][token])
+            review = st.review if st.review is not None else {}
+            refused = review.get("refused_replans", 0) + 1
+            review["refused_replans"] = refused
+            st.review = review
+            if refused >= MAX_REFUSED_REPLANS:
+                return self.pause("re-plan refused", f"the supervisor kept requesting re-plans of paused phases (last: {display_token(token)})")
             return "again"
         count = st.replans.get(token, 0) + 1
         history = st.replan_history.setdefault(token, [])
@@ -745,6 +751,8 @@ class ContractEngine(Engine):
             self.j.review(f"RE-PLAN CAP REACHED for {display_token(token)}: phase paused, {item}", out.replan.problem)
             return "again"
         st.replans[token] = count
+        if st.review:
+            st.review.pop("refused_replans", None)
         st.replan = {
             "source": "supervisor",
             "phase": label,

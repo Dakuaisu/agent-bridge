@@ -28,6 +28,17 @@ def test_heredoc_notes_do_not_pause_an_exchange(repo, clock) -> None:
     assert "OUTSIDE THE REPO" not in review_log(repo)
 
 
+@pytest.mark.parametrize("failure,notice", [(Cancelled(), "The owner stopped the bridge"), (QuestionAsked(["example?"]), "called an interactive question tool")])
+def test_retried_supervisor_review_keeps_audit_notes_once(repo, clock, failure, notice) -> None:
+    builder = FakeStep(text="report", tool_calls=[ToolCall("Write", "ignored")])
+    eng = make_engine(repo, clock, builder=[builder], supervisor=[failure, failure, DONE])
+    eng.kickoff("go")
+    assert eng.run() == 0
+    resend = eng.backends["supervisor"].sent[-1]
+    assert resend.count("The builder used file-writing tools") == 1
+    assert resend.count(notice) == 1
+
+
 @pytest.mark.parametrize("bad", [b"{", b"[]", b"\xff"])
 def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> None:
     eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
