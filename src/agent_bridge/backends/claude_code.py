@@ -19,6 +19,7 @@ from agent_bridge.backends.base import (
     AuthFailed,
     BillingFailed,
     Backend,
+    BackendError,
     CancelToken,
     Cancelled,
     Capabilities,
@@ -27,10 +28,12 @@ from agent_bridge.backends.base import (
     RateLimited,
     Reply,
     SessionLimit,
+    SessionMissing,
     Timeout,
     ToolCall,
     TransientError,
     Unsupported,
+    session_missing,
 )
 from agent_bridge import sandbox
 from agent_bridge.backends.proc import kill_group, run_streaming
@@ -131,21 +134,31 @@ class ClaudeCodeBackend(Backend):
             raise Unsupported(f"`{self.binary}` not found on PATH; install Claude Code and log in with `claude login`")
         return exe
 
+    def _preflight_command(self, *args: str) -> subprocess.CompletedProcess[str]:
+        label = " ".join(("claude", *args))
+        try:
+            return subprocess.run([self._exe(), *args], capture_output=True, encoding="utf-8", errors="replace",
+                                  timeout=60, env=child_env(self.billing_mode, self.env_extra))
+        except subprocess.TimeoutExpired as e:
+            raise Unsupported(f"`{label}` did not respond within 60 seconds") from e
+        except OSError as e:
+            raise Unsupported(f"could not run `{label}`: {e}") from e
+
     def version_check(self) -> str:
-        out = subprocess.run([self._exe(), "--version"], capture_output=True, text=True, timeout=60)
+        out = self._preflight_command("--version")
         version = out.stdout.strip() or out.stderr.strip()
         if out.returncode != 0 or not version:
             raise Unsupported(f"`claude --version` failed: {out.stderr.strip()[:300]}")
         return version
 
     def health_check(self) -> Health:
-        out = subprocess.run(
-            [self._exe(), "auth", "status"], capture_output=True, text=True, timeout=60, env=child_env(self.billing_mode, self.env_extra)
-        )
+        out = self._preflight_command("auth", "status")
         try:
             data = json.loads(out.stdout)
         except json.JSONDecodeError:
             return Health(False, f"`claude auth status` gave no JSON: {(out.stdout or out.stderr).strip()[:200]}")
+        if not isinstance(data, dict):
+            return Health(False, "`claude auth status` did not return a JSON object")
         if not data.get("loggedIn"):
             return Health(False, "Claude Code is not logged in: run `claude login`")
         detail = f"logged in ({data.get('authMethod')}, {data.get('subscriptionType') or 'no subscription'})"
@@ -280,13 +293,16 @@ class ClaudeCodeBackend(Backend):
             return self._turn(message, timeout=timeout, on_event=on_event, cancel=cancel, raw_path=raw_path, fresh=False)
         self._check_billing(parser.init)
         if parser.result is None:
-            text = stderr or "\n".join(result.lines[-5:])
-            if _UNKNOWN_OPTION.search(text):
-                raise Unsupported(f"this Claude Code CLI rejected a flag: {text[:400]}")
-            raise _classified(text or f"claude exited {result.returncode} with no result", datetime.now().astimezone())
+            if not fresh and session_missing(stderr):
+                raise SessionMissing(stderr[:400])
+            if _UNKNOWN_OPTION.search(stderr):
+                raise Unsupported(f"this Claude Code CLI rejected a flag: {stderr[:400]}")
+            raise _classified(stderr or f"claude exited {result.returncode} with no result and no stderr", datetime.now().astimezone())
         res = parser.result
         if res.get("is_error"):
-            raise _classified(str(res.get("result") or res.get("error") or res), datetime.now().astimezone())
+            error = _classified(str(res.get("result") or res.get("error") or res), datetime.now().astimezone())
+            error.cost_usd, error.usage = parser.cost_usd, parser.usage
+            raise error
         text = parser.all_text() or str(res.get("result") or "")
         if not text.strip():
             raise TransientError("claude returned no text")
@@ -313,7 +329,7 @@ class ClaudeCodeBackend(Backend):
             raise Unsupported("billing.mode is api-key but Claude Code used the subscription login")
 
 
-def _classified(text: str, now: datetime) -> Exception:
+def _classified(text: str, now: datetime) -> BackendError:
     kind = classify(text)
     if kind == "auth":
         return AuthFailed(f"{text[:300]}. Run `claude login`.")

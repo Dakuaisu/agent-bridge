@@ -27,10 +27,12 @@ from agent_bridge.backends.base import (
     BackendError,
     Cancelled,
     Event,
+    MessageTooLarge,
     QuestionAsked,
     RateLimited,
     Reply,
     SessionLimit,
+    SessionMissing,
     Timeout,
     TransientError,
     Unsupported,
@@ -1314,7 +1316,10 @@ class Engine:
                 on_session=lambda sid: self._record_session(role, sid),
                 raw_path=raw,
             )
-        except BackendError:
+        except BackendError as e:
+            if e.cost_usd is not None or e.usage:
+                self._account(role, e.cost_usd, e.usage)
+                self.save()
             raise
         except BaseException:
             # Ctrl-C or SIGTERM: stop the turn where it runs (opencode's server keeps going otherwise).
@@ -1323,7 +1328,8 @@ class Engine:
             except Exception:  # noqa: BLE001 - best effort on the way out
                 pass
             raise
-        self._account(role, reply)
+        self.st.counters.pop(f"missing_session_{role}", None)
+        self._account(role, reply.cost_usd, reply.usage)
         self.j.event(
             "turn_end",
             role=role,
@@ -1338,18 +1344,18 @@ class Engine:
         self._prune_turn_files()
         return reply
 
-    def _account(self, role: str, reply: Reply) -> None:
+    def _account(self, role: str, cost_usd: float | None, usage: dict[str, int]) -> None:
         """Usage per role and in total, at the engine's API prices (on a subscription this is not what is billed)."""
         u = self.st.usage
         u["turns"] = u.get("turns", 0) + 1
-        if reply.cost_usd is not None:
-            u["cost_usd"] = round(u.get("cost_usd", 0.0) + reply.cost_usd, 6)
-            self._run_cost += reply.cost_usd
+        if cost_usd is not None:
+            u["cost_usd"] = round(u.get("cost_usd", 0.0) + cost_usd, 6)
+            self._run_cost += cost_usd
         per = u.setdefault("roles", {}).setdefault(role, {})
         per["turns"] = per.get("turns", 0) + 1
-        if reply.cost_usd is not None:
-            per["cost_usd"] = round(per.get("cost_usd", 0.0) + reply.cost_usd, 6)
-        for key, value in (reply.usage or {}).items():
+        if cost_usd is not None:
+            per["cost_usd"] = round(per.get("cost_usd", 0.0) + cost_usd, 6)
+        for key, value in usage.items():
             per[key] = per.get(key, 0) + int(value)
 
     def _prune_turn_files(self, keep: int = 400) -> None:
@@ -1372,6 +1378,16 @@ class Engine:
         self.j.event("turn_error", role=role, error=kind, message=str(e))
         self.j.console(f"[{self.now():%H:%M:%S}] {role}: {kind}: {str(e)[:300]}")
         pending = st.pending if role == "builder" else None
+        if isinstance(e, SessionMissing):
+            reason = "the stored session no longer exists"
+            st.rotate[role] = reason
+            self.j.review(f"SESSION MISSING ({role})", f"{e}; the next attempt will use a fresh session")
+            if self._bump(f"missing_session_{role}") > 1:
+                return self.pause("missing session", f"{role}: a replacement session also went missing: {e}")
+            self.save()
+            return None
+        if isinstance(e, MessageTooLarge):
+            return self.pause("message too large", f"{role}: {e}")
         if isinstance(e, Unsupported):
             raise FatalError(f"{role}: {e}")
         if isinstance(e, BillingFailed):

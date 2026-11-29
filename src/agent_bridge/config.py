@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -437,10 +438,16 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
 
 def _positive_number(table: _Table, key: str) -> float | None:
     value = table.get(key, (int, float), None)
-    if value is not None and value <= 0:
-        table._bad(key, f"must be positive; got {value}")
+    if value is None:
         return None
-    return float(value) if value is not None else None
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number <= 0:
+        table._bad(key, f"must be positive and finite; got {value}")
+        return None
+    return number
 
 
 def toml_str(value: str) -> str:

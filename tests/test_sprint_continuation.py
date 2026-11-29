@@ -32,6 +32,14 @@ from test_planner import REVIEW, replan
 from test_tui import app_for
 
 
+@pytest.mark.parametrize("cap", ["nan", "+inf", "-inf"])
+def test_cost_cap_requires_finite_value(tmp_path, cap) -> None:
+    cfg = tmp_path / "bridge.toml"
+    cfg.write_text(f"version = 1\n[budget]\nmax_cost_usd = {cap}\n")
+    with pytest.raises(ConfigError, match="budget.max_cost_usd"):
+        load_config(cfg)
+
+
 @pytest.mark.parametrize("raw", [b"[]", b"null", b'{"schema":9}', b'{"schema":1,"future":{}}'])
 def test_bad_protected_state_is_visible_and_not_overwritten(repo, fakes, raw) -> None:
     (repo / "bridge.toml").write_text("version = 1\n")

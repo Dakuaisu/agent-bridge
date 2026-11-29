@@ -50,6 +50,11 @@ def test_sandbox_preflight_names_git_metadata_outside_its_roots(repo, clock, mon
     assert str(external) not in sandbox.profile(repo)
 
 
+def test_recent_clock_reset_is_not_tomorrow() -> None:
+    now = datetime(2026, 11, 29, 21, 42, 5, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    assert parse_reset("You've hit your session limit · resets 9:40pm (Asia/Calcutta)", now) == now
+
+
 def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
     calls = []
 

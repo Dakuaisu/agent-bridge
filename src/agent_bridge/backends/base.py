@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,6 +25,8 @@ class BackendError(Exception):
     def __init__(self, message: str = "") -> None:
         super().__init__(message)
         self.message = message
+        self.cost_usd: float | None = None
+        self.usage: dict[str, int] = {}
 
 
 class RateLimited(BackendError):
@@ -70,6 +73,24 @@ class Unsupported(BackendError):
 
 class TransientError(BackendError):
     pass
+
+
+class SessionMissing(BackendError):
+    """The backend explicitly says the session being resumed does not exist."""
+
+
+class MessageTooLarge(BackendError):
+    retryable = False
+
+
+_MISSING_SESSION = re.compile(
+    r"no conversation found with session ID\b|\b(?:unknown|no such) session\b|"
+    r"\bsession (?:[\w-]+ )?(?:not found|does not exist)\b", re.IGNORECASE
+)
+
+
+def session_missing(text: str) -> bool:
+    return bool(_MISSING_SESSION.search(text))
 
 
 @dataclass(frozen=True)

@@ -208,7 +208,9 @@ def _clock_reset(m: re.Match[str], now: datetime) -> datetime | None:
             return None
         return when.astimezone(now.tzinfo)
     when = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if when <= local_now:
+    if timedelta(0) <= local_now - when <= timedelta(minutes=5):
+        return now
+    if when < local_now:
         when += timedelta(days=1)
     return when.astimezone(now.tzinfo)
 
