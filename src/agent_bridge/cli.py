@@ -421,8 +421,17 @@ def cmd_run(a: argparse.Namespace) -> int:
         raise runtime.UsageError("--confirm-each needs owner input and cannot be combined with --background")
     repo, cfg, sd = load_project(a)
     if a.background:
-        argv = [x for x in sys.argv[1:] if x != "--background"] if a._argv is None else [x for x in a._argv if x != "--background"]
-        pid = runtime.spawn_background(repo, argv + ["--repo", str(repo)], sd)
+        limit = run_mode(a, default_forever=False)
+        mode = ["--forever"] if limit is None else ["--loop", str(limit)]
+        argv = ["run", *mode, "--repo", str(repo), "--config", str(cfg.path)]
+        if a.kickoff:
+            kickoff = "@" + str(Path(a.kickoff[1:]).resolve()) if a.kickoff.startswith("@") else a.kickoff
+            argv += ["--kickoff=" + kickoff]
+        if a.new_builder:
+            argv.append("--new-builder")
+        if a.new_supervisor:
+            argv.append("--new-supervisor")
+        pid = runtime.spawn_background(repo, argv, sd)
         print(f"running in the background (pid {pid}); watch with `agent-bridge logs -f`, stop with `agent-bridge stop`")
         return EXIT_OK
     argv = a._argv or ["run"]

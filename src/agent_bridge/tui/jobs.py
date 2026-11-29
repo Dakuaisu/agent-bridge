@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge.registry import state_home
+from agent_bridge.runtime import cli_argv
 from agent_bridge.safe_write import ensure_directory, open_append, unlink
 from agent_bridge.statedir import atomic_write_text
 
@@ -70,7 +70,7 @@ class Runner:
             out.write(f"{HEADER}{' '.join(argv)}\n")
             out.flush()
             proc = self._popen(
-                [sys.executable, "-m", "agent_bridge", *argv],
+                cli_argv(argv),
                 cwd=str(cwd),
                 stdin=subprocess.DEVNULL,
                 stdout=out,

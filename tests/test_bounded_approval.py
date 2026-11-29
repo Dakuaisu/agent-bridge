@@ -120,8 +120,8 @@ def test_detached_owner_command_preserves_requested_mode_in_spawned_argv(
     assert cli.main([*args, *mode, "--background", "--repo", str(repo), "--config", str(config)]) == 0
 
     assert len(spawned) == 1
-    assert spawned[0][:3] == [sys.executable, "-m", "agent_bridge"]
-    child = cli.build_parser().parse_args(spawned[0][3:])
+    assert spawned[0][:4] == [sys.executable, "-I", "-m", "agent_bridge"]
+    child = cli.build_parser().parse_args(spawned[0][4:])
     assert child.command == "run" and child.loop == expected and child.forever is (expected is None)
     assert child.repo == repo and child.config == config and not child.background
     state = State.load(StateDir(repo).state)

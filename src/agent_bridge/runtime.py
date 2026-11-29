@@ -292,7 +292,7 @@ def spawn_background(repo: Path, argv: list[str], sd: StateDir) -> int:
     log = open_append(sd.repo, sd.console_log)
     env = dict(os.environ, AGENT_BRIDGE_BACKGROUND="1")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "agent_bridge", *argv],
+        cli_argv(argv),
         cwd=repo,
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -302,6 +302,11 @@ def spawn_background(repo: Path, argv: list[str], sd: StateDir) -> int:
     )
     log.close()
     return proc.pid
+
+
+def cli_argv(argv: list[str]) -> list[str]:
+    """Import the installed bridge, independent of cwd, PYTHONPATH and the user site."""
+    return [sys.executable, "-I", "-m", "agent_bridge", *argv]
 
 
 def in_background() -> bool:

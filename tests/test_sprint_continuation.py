@@ -122,6 +122,15 @@ def test_initial_planner_backoff_is_resumable(repo, clock, paused) -> None:
     assert not again.backends["builder"].sent
 
 
+def test_dashboard_worker_imports_installed_bridge_in_isolated_mode(repo) -> None:
+    app = app_for(repo)
+    app.launch("fixture", ["status", "--repo", str(repo)])
+    assert app.runner.jobs[0].proc.cmd[:4] == [sys.executable, "-I", "-m", "agent_bridge"]
+    result = subprocess.run([sys.executable, "-I", "-c", "import agent_bridge; print(agent_bridge.__file__)"],
+                            cwd=repo, capture_output=True, text=True, check=True)
+    assert Path(result.stdout.strip()).is_file() and not Path(result.stdout.strip()).is_relative_to(repo)
+
+
 
 
 def test_approved_crlf_edit_rehashes_written_bytes_and_preserves_other_drift(repo, clock) -> None:
@@ -161,6 +170,22 @@ def test_idle_projects_get_distinct_ports_without_probing_real_ports(repo, tmp_p
         cli.pick_port(repo=other, port=4100)
 
 
+def test_detached_run_pins_relative_config_and_kickoff(repo, tmp_path, fakes, monkeypatch) -> None:
+    nested = repo / "nested"
+    nested.mkdir()
+    worktree = tmp_path / "configured"
+    worktree.mkdir()
+    config = nested / "custom.toml"
+    config.write_text(f'version = 1\n[project]\nrepo = {json.dumps(str(worktree))}\n')
+    kickoff = nested / "kickoff.md"
+    kickoff.write_text("fixture instructions\n")
+    spawned = []
+    monkeypatch.chdir(nested)
+    monkeypatch.setattr(runtime, "spawn_background", lambda repo, argv, sd: spawned.append((repo, argv)) or 77)
+    assert run("run", "--background", "--config", "custom.toml", "--kickoff", "@kickoff.md") == 0
+    work, argv = spawned[0]
+    child = cli.build_parser().parse_args(argv)
+    assert work == child.repo == worktree and child.config == config and child.kickoff == f"@{kickoff}"
 
 
 def test_bad_settlement_ids_report_failure_and_mixed_dispositions_are_refused(repo, clock, fakes, capsys) -> None:
