@@ -1,0 +1,34 @@
+from __future__ import annotations
+
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from agent_bridge import cli, runtime, sandbox, waits
+from agent_bridge.backends.base import Cancelled, QuestionAsked, ToolCall
+from agent_bridge.backends.fake import FakeStep
+from agent_bridge.engine import State
+from agent_bridge.limits import parse_reset
+from agent_bridge.repo import Repo
+from agent_bridge.statedir import atomic_write_json
+from agent_bridge.waits import ActiveWait, WaitSpec, begin_wait, check_wait, parse_wait_line
+
+from harness import DONE, make_engine, ok, review_log
+from test_audit import adopt
+
+
+@pytest.mark.parametrize("bad", [b"{", b"[]", b"\xff"])
+def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> None:
+    eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
+    item = eng.sd.inbox / "00-say.json"
+    item.write_bytes(bad)
+    eng.sd.inbox_put("say", {"text": "use sample data"}, "2026-11-29T18:00:00+00:00")
+    assert eng.run() == 0
+    assert "use sample data" in eng.backends["builder"].sent[0]
+    failed = eng.sd.inbox / "failed"
+    assert (failed / item.name).read_bytes() == bad
+    assert (failed / "00-say.error.txt").read_text().strip()
+    assert "OWNER INPUT SET ASIDE (00-say.json)" in review_log(repo)

@@ -22,7 +22,7 @@ from agent_bridge import __version__, contract, owner, registry, runtime
 from agent_bridge.backends.claude_code import neutral_dir
 from agent_bridge.clock import RealClock, iso
 from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, Config, ConfigError, load_config, render_config_template
-from agent_bridge.engine import State
+from agent_bridge.engine import ConfirmationUnavailable, State, StateError
 from agent_bridge.journal import read_events
 from agent_bridge.live import format_seconds, render_event
 from agent_bridge.planner import ContractEngine, PlanError
@@ -1036,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
     try:
         return args.func(args)
-    except (runtime.UsageError, ConfigError, PlanError) as e:
+    except (runtime.UsageError, ConfigError, PlanError, StateError) as e:
         print(f"agent-bridge: {e}", file=sys.stderr)
         return EXIT_USAGE
     except LockHeld as e:

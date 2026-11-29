@@ -11,7 +11,7 @@ from typing import Iterator, TextIO
 
 
 @contextlib.contextmanager
-def _parent(root: Path, path: Path) -> Iterator[tuple[int, str]]:
+def _parent(root: Path, path: Path, *, create: bool = True) -> Iterator[tuple[int, str]]:
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
     try:
@@ -23,10 +23,11 @@ def _parent(root: Path, path: Path) -> Iterator[tuple[int, str]]:
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in parts[:-1]:
-            try:
-                os.mkdir(part, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -49,16 +50,29 @@ def _existing(fd: int, name: str) -> tuple[int, bool, bool]:
         os.close(src)
 
 
-def atomic_write(root: Path, path: Path, text: str) -> None:
+def read_file(root: Path, path: Path) -> bytes:
+    """Read a regular, single-link file without following symlinks beneath root."""
+    with _parent(root, path, create=False) as (parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError(f"unsafe read target: {path}")
+            return stream.read()
+
+
+def atomic_write(root: Path, path: Path, text: str | bytes) -> None:
     """Replace a regular file under root without traversing symlinks."""
     with _parent(root, path) as (parent, name):
         mode, crlf, exists = _existing(parent, name)
-        if crlf and "\r\n" not in text:
-            text = text.replace("\n", "\r\n")
+        if isinstance(text, str):
+            if crlf and "\r\n" not in text:
+                text = text.replace("\n", "\r\n")
+            text = text.encode("utf-8")
         temp = f".{name}.{secrets.token_hex(12)}.tmp"
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            with os.fdopen(fd, "wb") as stream:
                 if exists:
                     os.fchmod(stream.fileno(), mode)
                 stream.write(text)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from agent_bridge.safe_write import ensure_directory, replace, unlink
+from agent_bridge.safe_write import ensure_directory, read_file, replace, unlink
 
 
 def _umask() -> int:
@@ -83,6 +83,14 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
+def read_record(root: Path, path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(read_file(root, path).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 class LockHeld(Exception):
     def __init__(self, info: dict[str, Any]) -> None:
         self.info = info
@@ -139,9 +147,10 @@ class BridgeLock:
 
 def read_lock_info(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8") or "{}")
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        info = read_json(path)
+    except (OSError, ValueError):
+        info = None
+    return info if isinstance(info, dict) and info else {"pid": "?"}
 
 
 def lock_holder(path: Path) -> dict[str, Any] | None:
@@ -167,6 +176,7 @@ def lock_holder(path: Path) -> dict[str, Any] | None:
 class InboxItem:
     path: Path
     data: dict[str, Any]
+    error: str | None = None
 
     @property
     def kind(self) -> str:
@@ -309,8 +319,15 @@ class StateDir:
         """Queued items, oldest first. They stay queued until ack(), so a crash loses nothing."""
         items = []
         for p in sorted(self.inbox.glob("*.json")):
-            data = read_json(p)
-            if isinstance(data, dict):
+            try:
+                data = json.loads(read_file(self.control, p).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError) as e:
+                items.append(InboxItem(p, {}, f"{type(e).__name__}: {e}"))
+            else:
                 items.append(InboxItem(p, data))
         return items
 

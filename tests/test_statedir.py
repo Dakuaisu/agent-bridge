@@ -113,9 +113,25 @@ def test_lock_held_message_names_the_pid(repo: Path) -> None:
     assert json.loads(json.dumps(err.info))["pid"] == 4242
 
 
-@pytest.mark.parametrize("bad", ["", "{not json"])
-def test_unreadable_lock_info_is_tolerated(repo: Path, bad: str) -> None:
+@pytest.mark.parametrize("bad", [b"", b"{not json", b"\xff", b"[]"])
+def test_unreadable_lock_info_is_tolerated(repo: Path, bad: bytes) -> None:
     sd = StateDir(repo)
     sd.ensure()
-    sd.lock.write_text(bad)
+    child = (
+        "import fcntl, sys\n"
+        "with open(sys.argv[1], 'wb') as f:\n"
+        "    fcntl.flock(f, fcntl.LOCK_EX)\n"
+        "    f.write(bytes.fromhex(sys.argv[2])); f.flush()\n"
+        "    print('ready', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    with subprocess.Popen([sys.executable, "-c", child, str(sd.lock), bad.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            assert proc.stdout.readline() == b"ready\n"
+            assert lock_holder(sd.lock) == {"pid": "?"}
+            with pytest.raises(LockHeld) as error:
+                BridgeLock(sd.lock).acquire({})
+            assert error.value.info == {"pid": "?"}
+        finally:
+            proc.stdin.close()
     assert lock_holder(sd.lock) is None

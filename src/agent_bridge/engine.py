@@ -220,6 +220,14 @@ class FatalError(Exception):
     """Unsupported version, flags or billing: stop with the fix, never retry."""
 
 
+class StateError(ValueError):
+    """Unreadable or unsupported protected state; never initialize over it."""
+
+
+class ConfirmationUnavailable(Exception):
+    """The owner input stream closed before a manual send decision."""
+
+
 @dataclass
 class State:
     schema: int = 1
@@ -253,11 +261,22 @@ class State:
 
     @classmethod
     def load(cls, path: Path) -> State:
-        data = read_json(path, default=None)
-        if not isinstance(data, dict):
+        missing = object()
+        try:
+            data = read_json(path, default=missing)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise StateError(f"cannot read protected state {path}: {exc}") from exc
+        if data is missing:
             return cls()
+        if not isinstance(data, dict):
+            raise StateError(f"invalid protected state {path}: expected an object")
+        version = data.get("schema", 1)
+        if type(version) is not int or version != 1:
+            raise StateError(f"unsupported protected state schema {version!r} in {path}")
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        if extra := data.keys() - known:
+            raise StateError(f"unrecognized protected state fields in {path}: {', '.join(sorted(extra))}")
+        return cls(**data)
 
     def save(self, path: Path, *, root: Path | None = None) -> None:
         atomic_write_json(path, asdict(self), root=root)
@@ -425,21 +444,32 @@ class Engine:
         """Deliver queued owner input into the state. True if something is bound for the builder."""
         for_builder = False
         for item in self.sd.inbox_peek():
-            if item.kind == "say":
-                # Names can repeat after ack. The inode distinguishes distinct files with the same name.
-                receipt = f"{item.path.name}:{item.path.stat().st_ino}"
+            error = item.error
+            if error is None and item.kind == "say":
+                # Persist the receipt before moving the input. A state write error must leave it queued.
+                try:
+                    receipt = f"{item.path.name}:{item.path.stat().st_ino}"
+                except FileNotFoundError:
+                    continue
                 if receipt != self.st.owner_inbox_receipt:
                     for_builder |= self.owner_message(str(item.data.get("text", "")), str(item.data.get("to", "both")), receipt=receipt)
                 self.sd.inbox_ack(item)
                 continue
             try:
-                for_builder |= self.handle_inbox_item(item.kind, item.data)
+                if error is None:
+                    for_builder |= self.handle_inbox_item(item.kind, item.data)
             except Exception as e:  # noqa: BLE001 - one bad item must not stop every later run
-                where = self.sd.inbox_set_aside(item, f"{type(e).__name__}: {e}")
-                self.j.review(f"OWNER INPUT SET ASIDE ({item.kind})", f"{type(e).__name__}: {e}\nmoved to {where}; nothing else was changed")
-                self.j.console(f"owner input ({item.kind}) failed and was set aside: {e}")
-                continue
-            self.sd.inbox_ack(item)
+                error = f"{type(e).__name__}: {e}"
+            if error is None:
+                self.sd.inbox_ack(item)
+            else:
+                label = item.kind or item.path.name
+                try:
+                    where = self.sd.inbox_set_aside(item, error)
+                    self.j.review(f"OWNER INPUT SET ASIDE ({label})", f"{error}\nmoved to {where}")
+                except OSError as e:
+                    self.j.review(f"COULD NOT SET ASIDE OWNER INPUT ({label})", f"{error}\n{e}")
+                self.j.console(f"owner input ({label}) failed: {error}")
         return for_builder
 
     def handle_inbox_item(self, kind: str, data: dict[str, Any]) -> bool:
