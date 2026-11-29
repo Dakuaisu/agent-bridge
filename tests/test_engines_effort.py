@@ -57,6 +57,9 @@ def engines_config(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         '[builder]\nvariant = "medium"\n[opencode]\nport = 4181\n',
         encoding="utf-8",
     )
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/PRD.md").write_text("# Test contract\n")
+    (tmp_path / "CLAUDE.md").write_text("# Test rules\n")
     monkeypatch.setattr(ClaudeCodeBackend, "version_check", lambda self: "fake claude")
     monkeypatch.setattr(OpencodeBackend, "version_check", lambda self: "fake opencode")
     return path

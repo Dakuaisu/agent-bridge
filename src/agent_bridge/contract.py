@@ -45,6 +45,21 @@ def drifted(cfg: Config, approved: dict[str, str | None]) -> list[str]:
     return sorted(path for path, digest in current.items() if approved.get(path) != digest)
 
 
+def owner_settings_problem(cfg: Config, approved: dict | None) -> str | None:
+    if approved is None:
+        return None
+    settings = approved.get("owner_settings")
+    if settings is None:
+        saved_hash = approved.get("hashes", {}).get(rel(cfg, cfg.path))
+        if saved_hash is None or cfg.source_hash != saved_hash:
+            return f"{cfg.path.name} changed and this approval has no saved owner settings; review it and run `agent-bridge approve --reapprove`"
+        return None
+    changed = [key for key, value in cfg.owner_settings().items() if key not in settings or settings[key] != value]
+    if changed:
+        return f"unapproved owner settings: {', '.join(changed)}; review {cfg.path.name} and run `agent-bridge approve --reapprove`"
+    return None
+
+
 # -- the PRD check
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")

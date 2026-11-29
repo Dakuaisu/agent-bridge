@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from string import Template
 from typing import Any, overload
@@ -157,6 +158,7 @@ class Config:
     rotation: RotationConfig
     safety: SafetyConfig
     notify: NotifyConfig = NotifyConfig()
+    source_hash: str | None = field(default=None, compare=False, repr=False)
 
     def role(self, name: str) -> RoleConfig:
         return self.roles[name]
@@ -288,7 +290,7 @@ def load_config(path: Path) -> Config:
         data = tomllib.loads(raw.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError([f"not valid TOML: {e}"], path) from None
-    return config_from_dict(data, path)
+    return replace(config_from_dict(data, path), source_hash=hashlib.sha256(raw).hexdigest())
 
 
 def config_from_dict(data: dict[str, Any], path: Path) -> Config:

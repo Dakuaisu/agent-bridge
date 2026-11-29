@@ -115,6 +115,13 @@ class ContractEngine(Engine):
             )
             return EXIT_UNSUPPORTED
         if self.st.contract is not None:
+            if problem := contract.owner_settings_problem(self.cfg, self.st.contract):
+                self.j.console(f"cannot start: {problem}")
+                self.j.review("RUN REFUSED: UNAPPROVED OWNER SETTINGS", problem)
+                return EXIT_UNSUPPORTED
+            if "owner_settings" not in self.st.contract:
+                self.st.contract["owner_settings"] = self.cfg.owner_settings()
+                self.save()
             changed = contract.drifted(self.cfg, self.st.contract.get("hashes", {}))
             if changed and changed != self.st.contract.get("outside_drift"):
                 self.st.contract["outside_drift"] = changed
@@ -122,9 +129,9 @@ class ContractEngine(Engine):
                 self.j.review(
                     "CONTRACT CHANGED OUTSIDE A TURN",
                     f"{', '.join(changed)} differ from the approved versions. If you changed them, approve the current files "
-                    "with `agent-bridge approve`.",
+                    "with `agent-bridge approve --reapprove`.",
                 )
-                self.j.console(f"warning: {', '.join(changed)} changed since approval; `agent-bridge approve` re-approves them")
+                self.j.console(f"warning: {', '.join(changed)} changed since approval; review them with `agent-bridge approve`")
         return super().run(exchanges=exchanges)
 
     def step(self) -> int | None:
@@ -384,16 +391,26 @@ class ContractEngine(Engine):
 
     # ------------------------------------------------------------------ approval
 
+    def _required_hashes(self) -> dict[str, str]:
+        try:
+            hashes = contract.contract_hashes(self.cfg)
+        except OSError as e:
+            raise PlanError(f"cannot read the full contract: {e}") from e
+        missing = [name for name, digest in hashes.items() if digest is None]
+        if missing:
+            raise PlanError(f"cannot approve: required contract files {', '.join(missing)} missing")
+        if self.cfg.source_hash != hashes[self.rel(self.cfg.path)]:
+            raise PlanError("the configuration changed during approval; review it and retry")
+        return hashes
+
     def approve_plan(self, *, auto: bool = False, adopt: bool = False) -> list[str]:
         self.cfg = load_config(self.cfg.path)
         cfg = self.cfg
         when = iso(self.now())
         notes: list[str] = []
         decisions = cfg.project.decisions
+        hashes = self._required_hashes()
         if adopt:
-            missing = [self.rel(p) for p in (cfg.project.prd, cfg.project.rules[0]) if not p.exists()]
-            if missing:
-                raise PlanError(f"cannot adopt a contract: {', '.join(missing)} missing")
             notes += [f"warning: {p}" for p in contract.lint_prd(_read(cfg.project.prd))]
         elif not auto:
             text = _read(decisions)
@@ -401,7 +418,6 @@ class ContractEngine(Engine):
                 block = re.search(rf"^##\s+{dec}\b.*?(?=^##\s|\Z)", text, re.MULTILINE | re.DOTALL)
                 if block and re.search(r"^-\s*Status:\s*PROPOSED\s*$", block.group(0), re.MULTILINE):
                     contract.set_decision_status(decisions, dec, f"APPROVED by the owner {when[:10]}", root=self.sd.repo)
-        hashes = contract.contract_hashes(cfg)
         listing = "\n".join(f"- {p}: sha256 {h}" for p, h in hashes.items())
         if adopt:
             title, by, status = "Existing contract adopted by the owner", "owner", "OWNER DECISION (agent-bridge approve)"
@@ -412,7 +428,7 @@ class ContractEngine(Engine):
         if decisions.exists() or not adopt:
             dec, _ = contract.append_decision(decisions, title=title, decided_by=by, status=status, body=f"Recorded by agent-bridge at {when}.\n\n{listing}", root=self.sd.repo)
             notes.append(f"recorded {dec} in {self.rel(decisions)}")
-        self.st.contract = {"approved_at": when, "by": by, "hashes": hashes, "auto_approve": auto, "drift": [], "outside_drift": []}
+        self.st.contract = {"approved_at": when, "by": by, "hashes": hashes, "owner_settings": cfg.owner_settings(), "auto_approve": auto, "drift": [], "outside_drift": []}
         if not adopt:
             pl = self.st.planning or {}
             pl["stage"] = "approved"
@@ -464,7 +480,7 @@ class ContractEngine(Engine):
     def reapprove_contract(self, *, title: str = "Contract re-approved by the owner", reason: str = "", via: str = "agent-bridge approve") -> list[str]:
         changed = contract.drifted(self.cfg, (self.st.contract or {}).get("hashes", {}))
         self.cfg = load_config(self.cfg.path)
-        hashes = contract.contract_hashes(self.cfg)
+        hashes = self._required_hashes()
         listing = "\n".join(f"- {p}: sha256 {h}" for p, h in hashes.items())
         why = f"{reason}\n\n" if reason else ""
         dec, _ = contract.append_decision(
@@ -475,7 +491,8 @@ class ContractEngine(Engine):
             status=f"OWNER DECISION ({via})",
             body=f"{why}Changed since the last approval: {', '.join(changed) or 'nothing'}.\n\n{listing}",
         )
-        self.st.contract = {**(self.st.contract or {}), "hashes": hashes, "drift": [], "outside_drift": [], "approved_at": iso(self.now())}
+        self.st.contract = {**(self.st.contract or {}), "hashes": hashes, "owner_settings": self.cfg.owner_settings(),
+                            "drift": [], "outside_drift": [], "approved_at": iso(self.now())}
         self.save()
         self.j.review("CONTRACT RE-APPROVED (owner)", listing)
         return [f"re-approved {', '.join(changed) or 'the unchanged contract'}; recorded {dec}"]

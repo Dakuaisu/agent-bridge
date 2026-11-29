@@ -198,6 +198,8 @@ def preflight(engine: ContractEngine, roles: tuple[str, ...] = ROLES) -> tuple[l
     """(fatal problems, warnings); no model calls."""
     fatal: list[str] = []
     warnings: list[str] = []
+    if problem := contract.owner_settings_problem(engine.cfg, engine.st.contract):
+        return [problem], warnings
     for role in roles:
         backend = engine.backends[role]
         try:

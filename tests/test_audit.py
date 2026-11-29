@@ -427,7 +427,7 @@ def test_decide_with_questions_does_not_block_a_later_approve(repo: Path, fakes:
     assert state.phase == "COMPLETE" and state.planning is None
     (repo / "docs/PRD.md").write_text((repo / "docs/PRD.md").read_text() + "\n<!-- owner edit -->\n")
     capsys.readouterr()
-    assert run("approve", "--repo", str(repo)) == 0
+    assert run("approve", "--reapprove", "--repo", str(repo)) == 0
     assert "re-approved" in capsys.readouterr().out
 
 

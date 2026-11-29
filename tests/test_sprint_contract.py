@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import shlex
+
+import pytest
+
+from agent_bridge import contract, owner, runtime
+from agent_bridge.engine import State
+from agent_bridge.repo import Snapshot
+from agent_bridge.tui.model import ProjectWatcher
+
+from fixtures import PRD, QUESTIONS, change
+from harness import DONE, make_engine, ok, review_log
+from test_audit import adopt
+from test_cli import fakes, run  # noqa: F401 (fixture re-export)
+from test_planner import REVIEW, replan
+
+
+
+
+@pytest.mark.parametrize("setting,edit", [("safety.sandbox", "[safety]\nsandbox = 'off'\n"), ("project.verify", "verify = 'fixture-check'\n")])
+def test_unapproved_owner_settings_refuse_run_before_preflight(repo, clock, setting, edit) -> None:
+    initial = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    initial.kickoff("go")
+    restarted = make_engine(repo, clock, engine_cls=type(initial), planner=[], builder=[], supervisor=[], toml=edit)
+    fatal, warnings = runtime.preflight(restarted)
+    assert len(fatal) == 1 and setting in fatal[0] and not warnings
+    assert restarted.run() == 2
+    assert not restarted.backends["builder"].sent and not restarted.backends["supervisor"].sent
+    assert State.load(initial.sd.state).contract["owner_settings"][setting] == initial.cfg.owner_settings()[setting]
+
+
+def test_reapprove_requires_explicit_flag_and_reports_builder_drift(repo, clock, fakes, capsys) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    eng.st.contract["drift"] = ["docs/PRD.md"]
+    eng.save()
+    eng.cfg.project.prd.write_text(PRD + "\nOwner review pending.\n")
+    before = eng.sd.state.read_bytes(), eng.cfg.project.decisions.read_bytes()
+    assert run("approve", "--repo", str(repo)) == 3
+    preview = capsys.readouterr().out
+    assert "docs/PRD.md (change observed during a builder turn)" in preview and "--reapprove" in preview
+    assert before == (eng.sd.state.read_bytes(), eng.cfg.project.decisions.read_bytes())
+    assert run("approve", "--reapprove", "--repo", str(repo)) == 0
+    assert not contract.drifted(eng.cfg, State.load(eng.sd.state).contract["hashes"])

@@ -292,10 +292,14 @@ def _init_new_project(a: argparse.Namespace, sd: StateDir) -> Config:
 
 
 def cmd_approve(a: argparse.Namespace) -> int:
-    repo, cfg, sd = load_project(a)
+    if a.reject and a.ids:
+        raise runtime.UsageError("--reject cannot be combined with positional approval IDs")
     ids = list(a.ids or []) + ([a.reject] if a.reject else [])
+    if a.reapprove and (ids or a.done):
+        raise runtime.UsageError("--reapprove cannot be combined with plan-change IDs, --reject or --done")
     if a.done and ids:
         raise runtime.UsageError("--done records phases; settle plan changes in a separate approve")
+    repo, cfg, sd = load_project(a)
     argv = ["approve", "--done", *a.done] if a.done else ["approve", *ids]
     try:
         lock = runtime.acquire_project_lock(sd, argv)
@@ -328,6 +332,8 @@ def cmd_approve(a: argparse.Namespace) -> int:
 def _approve_contract(a: argparse.Namespace, engine: ContractEngine) -> int | None:
     """Approve under ownership; None means there was no approval to act on."""
     st = engine.st
+    if a.reapprove and st.contract is None:
+        raise runtime.UsageError("there is no contract to re-approve; use `agent-bridge approve` for initial approval")
     if st.contract is None and st.planning and st.planning.get("stage") != "approved" and st.phase != "PLAN_REVIEW":
         raise runtime.UsageError(
             f"the planner has not finished ({st.phase}); `agent-bridge run` continues the planning, or answer it with "
@@ -350,18 +356,25 @@ def _approve_contract(a: argparse.Namespace, engine: ContractEngine) -> int | No
             return engine.run(exchanges=run_mode(a))
 
         return start(engine, ["approve", "--adopt"], adopt)
-    if contract.drifted(engine.cfg, st.contract.get("hashes", {})):
-        for note in engine.reapprove_contract():
-            print(note)
-        return EXIT_OK
+    changed = contract.drifted(engine.cfg, st.contract.get("hashes", {}))
+    if changed:
+        builder_drift = set(st.contract.get("drift", []))
+        print("Contract files changed since approval:")
+        for name in changed:
+            print(f"  {name}" + (" (change observed during a builder turn)" if name in builder_drift else ""))
+        if a.reapprove:
+            for note in engine.reapprove_contract():
+                print(note)
+        else:
+            print("Review these files, then run `agent-bridge approve --reapprove` to accept them.")
     waiting = engine.waiting_changes()
     if waiting:
         print("plan changes waiting for you (approve by id, or --reject ID --reason ...):")
         for c in waiting:
             print(f"  {c['id']} {c['title']} (affects {', '.join(display_token(t) for t in c['affects'])}; diff {c['diff']})")
-    else:
+    elif not changed:
         print("nothing to approve: the contract is approved and unchanged")
-    return None
+    return (EXIT_OK if a.reapprove else EXIT_PAUSED) if changed else None
 
 
 def cmd_decide(a: argparse.Namespace) -> int:
@@ -730,7 +743,7 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
     print(f"changed {summary}" + (f"; opencode port {chosen_port}" if chosen_port else ""))
     if st.contract:
         if drift_before:
-            print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve`")
+            print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve --reapprove`")
         else:
             engine = runtime.build_engine(new_cfg, sd, live=False, echo=False)
             for line in engine.reapprove_contract(title="Engines changed by the owner", reason=f"Engines: {summary}.", via="agent-bridge engines"):
@@ -895,7 +908,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     print(f".gitignore:   {'ignores .bridge/' if ignored else 'does not ignore .bridge/ (init adds it)'}")
     agents = repo / "AGENTS.md"
     print(f"AGENTS.md:    {'symlink to ' + os.readlink(agents) if agents.is_symlink() else 'regular file' if agents.exists() else 'missing'}")
-    for label, p in (("PRD", cfg.project.prd), ("rules", cfg.project.rules[0]), ("ledger", cfg.project.decisions), ("open items", cfg.project.open_items), ("results", cfg.project.results)):
+    for label, p in (("PRD", cfg.project.prd), *(("rules", p) for p in cfg.project.rules), ("ledger", cfg.project.decisions), ("open items", cfg.project.open_items), ("results", cfg.project.results)):
         print(f"{label + ':':<13} {p.relative_to(repo)} {'(present)' if p.exists() else '(missing)'}")
     st = engine.st
     if st.contract:
@@ -959,6 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("approve", cmd_approve, "approve the plan, adopt an existing contract, or settle waiting plan changes")
     p.add_argument("ids", nargs="*", metavar="PC-n", help="plan changes to approve")
     p.add_argument("--reject", metavar="PC-n", help="reject a waiting plan change")
+    p.add_argument("--reapprove", action="store_true", help="explicitly accept changes to the already approved contract")
     p.add_argument("--done", action="append", metavar="PHASE", help='record a phase finished before agent-bridge as complete: 3, "Phase 3" or its heading (repeatable)')
     p.add_argument("--reason", help="why (with --reject), or the evidence (with --done)")
     mode(p)
