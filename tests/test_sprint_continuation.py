@@ -16,6 +16,7 @@ from agent_bridge import cli, contract, runtime
 from agent_bridge.backends.base import TransientError
 from agent_bridge.config import ConfigError, load_config
 from agent_bridge.engine import State, StateError
+from agent_bridge.journal import log_tail
 from agent_bridge.live import render_event
 from agent_bridge.planner import ContractEngine, PlanError, load_questions
 from agent_bridge.protocol import Edit, parse_planner
@@ -223,6 +224,23 @@ def test_manual_fresh_builder_retires_once_and_receives_handoff(repo, clock, fak
     rows = json.loads(eng.sd.sessions.read_bytes())
     assert len([r for r in rows if r["id"] == "old" and r.get("retired")]) == 1
 
+
+
+def test_log_snapshot_reads_only_the_tail_and_keeps_partial_line(capsys) -> None:
+    class Counted(io.BytesIO):
+        count = 0
+
+        def read(self, n=-1):
+            data = super().read(n)
+            self.count += len(data)
+            return data
+
+    source = Counted((b"fixture\n" * 2048) + b"latest\npartial")
+    pending = cli._show_log_snapshot(source, SimpleNamespace(n=1, follow=True), rendered=False)
+    assert pending == b"partial" and capsys.readouterr().out == "latest\n"
+    assert source.count < len(source.getvalue()) and source.tell() == len(source.getvalue())
+    giant = Counted(b"a" * 250)
+    assert log_tail(giant, 1, max_bytes=40) == b"[earlier bytes omitted] " + b"a" * 40
 
 
 def test_manual_confirmation_survives_eof_without_regenerating_reply(repo, clock, monkeypatch) -> None:

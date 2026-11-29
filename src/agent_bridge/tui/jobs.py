@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from agent_bridge.registry import state_home
 from agent_bridge.runtime import cli_argv
+from agent_bridge.journal import log_tail
 from agent_bridge.safe_write import ensure_directory, open_append, unlink
 from agent_bridge.statedir import atomic_write_text
 
@@ -49,14 +50,23 @@ class Job:
     code: int | None = None
 
     def output(self) -> str:
+        return "\n".join(self._lines(None))
+
+    def _lines(self, n: int | None) -> list[str]:
         try:
-            text = self.log.read_text(encoding="utf-8", errors="replace")
+            with self.log.open("rb") as stream:
+                text = log_tail(stream, n).decode("utf-8", "replace")
         except OSError:
-            return ""
-        return "\n".join(line for line in text.splitlines() if not line.startswith(HEADER))
+            return []
+        return [line for line in text.splitlines() if not line.startswith(HEADER)]
 
     def tail(self, n: int = 2) -> list[str]:
-        return [line.strip() for line in self.output().splitlines() if line.strip()][-n:]
+        if not n:
+            return []
+        lines = [line.strip() for line in self._lines(n + 10) if line.strip()]
+        if len(lines) < n:
+            lines = [line.strip() for line in self._lines(None) if line.strip()]
+        return lines[-n:]
 
 
 class Runner:

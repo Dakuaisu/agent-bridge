@@ -7,13 +7,16 @@ import json
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from agent_bridge.clock import Clock, iso
 from agent_bridge.safe_write import open_append
 from agent_bridge.statedir import StateDir
 
 RULE = "=" * 70
+LOG_TAIL_BYTES = 2_000_000
+_TAIL_BLOCK = 8192
+TRUNCATED_LINE = b"[earlier bytes omitted] "
 
 
 class Journal:
@@ -94,3 +97,25 @@ def read_events(path: Path, tail_bytes: int | None = None) -> list[dict[str, Any
         except json.JSONDecodeError:
             continue
     return records
+
+
+def log_tail(stream: BinaryIO, n: int | None, *, max_bytes: int = LOG_TAIL_BYTES) -> bytes:
+    """Read backward for the requested lines, up to the byte cap, leaving the cursor at EOF."""
+    size = pos = stream.seek(0, 2)
+    floor = max(0, size - max_bytes)
+    blocks = []
+    newlines = 0
+    while pos > floor and (n is None or newlines < n + 2):
+        start = max(floor, pos - _TAIL_BLOCK)
+        stream.seek(start)
+        block = stream.read(pos - start)
+        blocks.append(block)
+        newlines += block.count(b"\n")
+        pos = start
+    stream.seek(size)
+    data = b"".join(reversed(blocks))
+    if pos:
+        _, newline, suffix = data.partition(b"\n")
+        # An enormous last line is shown as a marked suffix, or retained for --follow.
+        return suffix if newline and suffix else TRUNCATED_LINE + data
+    return data

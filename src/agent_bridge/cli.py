@@ -23,7 +23,7 @@ from agent_bridge.backends.claude_code import neutral_dir
 from agent_bridge.clock import RealClock, iso
 from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, Config, ConfigError, load_config, render_config_template
 from agent_bridge.engine import ConfirmationUnavailable, State, StateError
-from agent_bridge.journal import read_events
+from agent_bridge.journal import LOG_TAIL_BYTES, TRUNCATED_LINE, log_tail, read_events
 from agent_bridge.live import format_seconds, render_event
 from agent_bridge.planner import ContractEngine, PlanError
 from agent_bridge.protocol import display_token
@@ -833,16 +833,10 @@ def _log_event(line: str) -> dict[str, Any] | None:
 
 def _show_log_snapshot(stream: BufferedReader, a: argparse.Namespace, *, rendered: bool) -> bytes:
     """Display a snapshot and leave the stream at the exact byte where following should start."""
-    size = os.fstat(stream.fileno()).st_size
     if a.n == 0:
-        stream.seek(size)
+        stream.seek(0, 2)
         return b""
-    if rendered:
-        start = max(0, size - max(2_000_000, a.n * 20_000))
-        if start:
-            stream.seek(start - 1)
-            stream.readline(size - start + 1)
-    data = stream.read(max(0, size - stream.tell()))
+    data = log_tail(stream, None if rendered else a.n)
     pending = b""
     if a.follow:
         complete, newline, pending = data.rpartition(b"\n")
@@ -862,14 +856,19 @@ def _follow_read(stream: BufferedReader, pending: bytes, *, rendered: bool) -> b
     if os.fstat(stream.fileno()).st_size < stream.tell():
         stream.seek(0)
         pending = b""
-    lines = (pending + stream.read()).split(b"\n")
-    for line in lines[:-1]:
-        text = line.decode("utf-8", errors="replace").removesuffix("\r")
-        if not rendered:
-            print(text, flush=True)
-        elif (record := _log_event(text)) is not None and (output := render_event(record)):
-            print(output, flush=True)
-    return lines[-1]
+    stop = os.fstat(stream.fileno()).st_size
+    while stream.tell() < stop and (data := stream.read(min(65536, stop - stream.tell()))):
+        lines = (pending + data).split(b"\n")
+        for line in lines[:-1]:
+            text = line.decode("utf-8", errors="replace").removesuffix("\r")
+            if not rendered:
+                print(text, flush=True)
+            elif (record := _log_event(text)) is not None and (output := render_event(record)):
+                print(output, flush=True)
+        pending = lines[-1]
+        if len(pending) > LOG_TAIL_BYTES:
+            pending = TRUNCATED_LINE + pending[-(LOG_TAIL_BYTES - len(TRUNCATED_LINE)):]
+    return pending
 
 
 def _follow(path: Path, stream: BufferedReader | None, pending: bytes, *, rendered: bool) -> None:
