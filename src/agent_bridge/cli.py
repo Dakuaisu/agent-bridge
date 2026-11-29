@@ -176,7 +176,6 @@ def converse(engine, exchanges: int | None) -> int:
 
 
 def start(engine: ContractEngine, argv: list[str], body: Callable[[], int]) -> int:
-    engine.sd.clear_stop()
     fatal, warnings = runtime.preflight(engine)
     for w in warnings:
         engine.j.console(f"warning: {w}")

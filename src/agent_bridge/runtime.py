@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -261,7 +262,9 @@ def start_caffeinate(enabled: bool) -> subprocess.Popen[bytes] | None:
 def acquire_project_lock(sd: StateDir, argv: list[str]) -> BridgeLock:
     """Acquire ownership before loading state; use the returned lock as a context manager."""
     lock = BridgeLock(sd.lock)
+    started_ns = time.time_ns()
     lock.acquire({"started": iso(RealClock().now()), "argv": argv})
+    sd.stop_since_ns = started_ns
     return lock
 
 

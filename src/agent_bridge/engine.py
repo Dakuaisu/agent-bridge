@@ -369,7 +369,12 @@ class Engine:
         self._run_cost = 0.0
         if self.st.phase == "PAUSED":
             self._resume_from_pause()
-        self._end_leftover_agent()
+        if self.sd.stop_requested():
+            return self._stop()
+        try:
+            self._end_leftover_agent()
+        except PidProbeError as e:
+            return self.pause("leftover agent", f"{e}. The old turn was not resent; check the process before resuming.")
         self._verify_sessions()
         self._recover_in_flight()
         self.j.event("run_start", phase=self.st.phase, exchange=self.st.exchange, limit=exchanges)
@@ -426,10 +431,14 @@ class Engine:
         pause = self.st.pause or {}
         self.st.phase = pause.get("resume") or "IDLE"
         self.st.pause = None
-        self.sd.clear_stop()
+        cap = self.cfg.budget.max_unchanged_exchanges
+        new_streak = cap is not None and self.st.counters.get("unchanged", 0) >= cap
+        if new_streak:
+            # Checked before every turn, so a streak kept at the cap would pause the resumed run before it sends one.
+            self.st.counters["unchanged"] = 0
         unlink(self.sd.repo, self.sd.paused)
         self.save()
-        self.j.event("resumed", reason=pause.get("reason"), phase=self.st.phase)
+        self.j.event("resumed", reason=pause.get("reason"), phase=self.st.phase, unchanged_reset=new_streak)
 
     def _track_agent(self, proc: Any) -> None:
         """Remember the running agent process: a bridge killed with SIGKILL cannot end it, its next start can."""
@@ -1416,6 +1425,7 @@ class Engine:
             atomic_write_text(self.sd.unsent, unsent, root=self.sd.repo)
         detail = f"STOP file found; unsent message saved to {self.sd.unsent}" if unsent else "STOP file found"
         self.pause("stop", detail, resume=self.st.phase)
+        self.sd.clear_stop()
         self.j.console(f"Stopped at exchange {self.st.exchange}." + (f" Unsent message: {self.sd.unsent}" if unsent else ""))
         return EXIT_OK
 

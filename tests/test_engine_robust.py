@@ -247,6 +247,25 @@ def test_idle_note_then_backstop_sleep_then_budget_pause(repo: Path, clock: Fake
     assert "max_unchanged_exchanges reached: 6" in state(repo).pause["detail"]
 
 
+@pytest.mark.parametrize("resume", ["run", "say", "kickoff"])
+def test_resuming_after_the_unchanged_cap_starts_a_new_streak(repo: Path, clock: FakeClock, resume: str) -> None:
+    eng = make_engine(repo, clock, builder=["no change"] * 20, supervisor=[ok("wait more")] * 20, toml="[budget]\nmax_unchanged_exchanges = 6\n")
+    eng.kickoff("go")
+    assert eng.run() == 3
+    builder = eng.backends["builder"].sent
+    first = len(builder)
+    if resume == "say":
+        eng.owner_message("please continue")
+    elif resume == "kickoff":
+        eng.kickoff("please continue")
+    assert eng.run() == 3
+    assert len(builder) - first == 6
+    if resume != "run":
+        assert "please continue" in builder[first]
+    assert "max_unchanged_exchanges reached: 6" in state(repo).pause["detail"]
+    assert [e["unchanged_reset"] for e in events(repo, "resumed")] == [True]
+
+
 # -- rotation
 
 

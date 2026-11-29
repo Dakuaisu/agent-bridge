@@ -187,6 +187,7 @@ class StateDir:
     def __init__(self, repo: Path) -> None:
         self.repo = Path(repo)
         self.root = self.repo / ".bridge"
+        self.stop_since_ns: int | None = None
         self.control = control_dir(self.repo)
         if self.control.resolve().is_relative_to(self.repo.resolve()):
             raise OSError("agent-bridge control directory must be outside the repository")
@@ -308,10 +309,17 @@ class StateDir:
     # -- stop
 
     def stop_requested(self) -> bool:
-        return self.stop_file.exists() or self.stop_now_file.exists()
+        return self._has_stop(self.stop_file) or self.stop_now_requested()
 
     def stop_now_requested(self) -> bool:
-        return self.stop_now_file.exists()
+        return self._has_stop(self.stop_now_file)
+
+    def _has_stop(self, path: Path) -> bool:
+        try:
+            modified = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return False
+        return self.stop_since_ns is None or modified >= self.stop_since_ns
 
     def request_stop(self, now: bool = False) -> None:
         atomic_write_text(self.stop_file, "", root=self.repo)

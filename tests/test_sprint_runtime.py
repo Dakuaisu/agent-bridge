@@ -134,6 +134,27 @@ def test_unavailable_pid_probe_does_not_report_exit_or_resend(repo, clock, monke
     assert eng.sd.agent_pid.exists() and not eng.backends["builder"].sent
 
 
+@pytest.mark.parametrize("during_start", [False, True])
+def test_stop_observed_since_project_lock_acquisition(repo, clock, monkeypatch, during_start) -> None:
+    eng = adopt(repo, clock, builder=["report"], supervisor=[DONE], planner=[])
+    eng.kickoff("go")
+    eng.pause("owner pause", "fixture pause")
+    eng.sd.request_stop()
+    os.utime(eng.sd.stop_file, ns=(1, 1))
+
+    def preflight(_):
+        if during_start:
+            eng.sd.request_stop(now=True)
+        return [], []
+
+    monkeypatch.setattr(runtime, "preflight", preflight)
+    monkeypatch.setattr(runtime, "start_caffeinate", lambda *_: None)
+    with runtime.acquire_project_lock(eng.sd, ["run"]):
+        assert cli.start(eng, ["run"], eng.run) == 0
+    assert eng.st.phase == ("PAUSED" if during_start else "COMPLETE")
+    assert len(eng.backends["builder"].sent) == (0 if during_start else 1)
+
+
 def test_repo_reads_pass_git_helper_disabling_options(tmp_path, monkeypatch) -> None:
     calls = []
 
