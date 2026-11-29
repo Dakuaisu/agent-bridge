@@ -24,6 +24,7 @@ _BLOCKED = re.compile(r"OWNER-BLOCKED\b", re.IGNORECASE)
 _RESOLVED_HEADING = re.compile(r"(?:^|[:(—]\s*)RESOLVED\b", re.IGNORECASE)
 _TABLE_TOKEN = re.compile(r"\\[\\|]|\|")
 _TABLE_RULE = re.compile(r":?-{3,}:?")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
 @dataclass
@@ -105,7 +106,18 @@ def table_rows(text: str) -> Iterator[tuple[int, list[str], list[str]]]:
     """Yield Markdown table body rows with their 1-based lines and headers."""
     header: list[str] = []
     previous: list[str] = []
+    fence = ""
     for line, row in enumerate(text.splitlines(), 1):
+        if match := _FENCE.match(row):
+            ticks = match[1]
+            if not fence:
+                fence = ticks
+            elif ticks[0] == fence[0] and len(ticks) >= len(fence) and not match[2].strip():
+                fence = ""
+            header = previous = []
+            continue
+        if fence:
+            continue
         cells = _table_cells(row)
         if not cells:
             header = []

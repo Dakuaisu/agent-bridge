@@ -94,10 +94,15 @@ def parse_results(path: Path) -> tuple[list[dict[str, str]], str | None]:
         text = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return [], f"there is no results register ({path.name} does not exist)"
-    rows = [
-        {header[i].lower() if i < len(header) else f"col{i}": cell for i, cell in enumerate(cells)}
-        for _, header, cells in owner.table_rows(text)
-    ]
+    except OSError as e:
+        return [], f"cannot read results register ({path.name}): {e}"
+    rows = []
+    for _, header, cells in owner.table_rows(text):
+        keys = {value.strip(" *_`").casefold() for value in header}
+        if not ({"value", "kind"} <= keys and keys & {"id", "result id"}
+                and keys & {"what", "what was measured", "measurement", "metric", "measure"}):
+            continue
+        rows.append({key.strip(" *_`").casefold(): cell for key, cell in zip(header, cells)})
     if not rows:
         return [], f"the results register ({path.name}) has no rows"
     return rows, None
@@ -236,8 +241,8 @@ def render_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, repor
     else:
         groups: dict[str, list[dict[str, str]]] = {"real": [], "development": [], "unlabelled": []}
         for row in rows:
-            kind = _col(row, "kind").lower()
-            key = "real" if kind.startswith("real") else "development" if kind.startswith("dev") else "unlabelled"
+            kind = row.get("kind", "").strip(" *_`").casefold()
+            key = {"real": "real", "development": "development", "dev": "development"}.get(kind, "unlabelled")
             groups[key].append(row)
         for key, title in (("real", "Real results"), ("development", "Development results (never presented as real)"), ("unlabelled", "Rows with no valid kind (fix the register)")):
             lines += [f"### {title} ({len(groups[key])})", ""]

@@ -250,6 +250,16 @@ def test_report_and_watchers_use_persisted_launch_dates(repo, clock, fakes, monk
     assert snap.warnings_cutoff_known and not snap.warnings
 
 
+def test_report_distinguishes_measurements_from_examples_and_unknown_kinds(repo, clock) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    header = "| id | what | value | kind |\n| --- | --- | --- | --- |\n"
+    eng.cfg.project.results.write_text(f"```md\n{header}| outside | sample | 3 | real |\n```\n\n{header}"
+                                       "| real-1 | measurement | 5 | real |\n"
+                                       "| simulated | model | 2 | realistic simulation |\n")
+    report = render_report(eng.cfg, eng.sd, eng.st, now=eng.now(), report_dir=repo)
+    assert "Real results (1)" in report and "outside: sample" not in report
+    assert "simulated: model" in report.split("Rows with no valid kind", 1)[1]
+
 
 def test_log_snapshot_reads_only_the_tail_and_keeps_partial_line(capsys) -> None:
     class Counted(io.BytesIO):
