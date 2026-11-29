@@ -103,9 +103,9 @@ class ContractEngine(Engine):
             hashes = self.st.contract.get("hashes", {})
             for result in results:
                 name = self.rel(result.path)
-                before = hashlib.sha256(result.before.encode("utf-8")).hexdigest()
+                before = result.before_hash()
                 if name in hashes and hashes[name] == before:
-                    hashes[name] = hashlib.sha256(result.after.encode("utf-8")).hexdigest()
+                    hashes[name] = hashlib.sha256(result.rendered()).hexdigest()
 
     def blocked_map(self) -> dict[str, str]:
         found: dict[str, str] = {}
@@ -814,7 +814,11 @@ class ContractEngine(Engine):
         problems = self._check_change(results)
         if problems:
             return self._replan_retry(problems)
-        return self._record_change(out, results)
+        try:
+            assessment = contract.assess(self.cfg, out.edits, out.material, results=results)
+        except contract.EditError as e:
+            return self._replan_retry([str(e)])
+        return self._record_change(out, results, assessment)
 
     def _check_change(self, results: list[contract.EditResult]) -> list[str]:
         """What a plan change may not do, whatever it calls itself: touch the owner's settings, or rewrite who decided what."""
@@ -870,7 +874,7 @@ class ContractEngine(Engine):
         self.save()
         return None
 
-    def _record_change(self, out: PlannerOutput, results: list[contract.EditResult]) -> int | None:
+    def _record_change(self, out: PlannerOutput, results: list[contract.EditResult], assessment: contract.Assessment) -> int | None:
         st, cfg = self.st, self.cfg
         rp = st.replan or {}
         source = rp.get("source")
@@ -878,7 +882,6 @@ class ContractEngine(Engine):
         diff_path = self.sd.plan / "changes" / f"{pc}.diff"
         atomic_write_text(diff_path, contract.unified_diff(cfg, results), root=self.sd.repo)
         diff_rel = f".bridge/plan/changes/{pc}.diff"
-        assessment = contract.assess(cfg, out.edits, out.material)
         affects = sorted(out.affects | assessment.affects)
         if source == "owner":
             outcome = "owner"
@@ -950,7 +953,7 @@ class ContractEngine(Engine):
         if outcome == "awaiting":
             protected = self._change_copy(record)
             paths = {p.resolve() for p in cfg.contract_files()}
-            protected["before"] = {self.rel(r.path): hashlib.sha256(r.before.encode("utf-8")).hexdigest() for r in results if r.path.resolve() in paths}
+            protected["before"] = {self.rel(r.path): r.before_hash() for r in results if r.path.resolve() in paths}
             atomic_write_json(self.sd.trusted_changes / f"{pc}.json", protected, root=self.sd.control)
         self.j.review(f"PLAN CHANGE {pc} ({outcome}): {out.title}", f"{status}; affects {shown}; {dec}; diff {diff_rel}")
         if outcome == "awaiting":

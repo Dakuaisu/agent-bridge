@@ -44,6 +44,24 @@ def test_reapprove_requires_explicit_flag_and_reports_builder_drift(repo, clock,
     assert not contract.drifted(eng.cfg, State.load(eng.sd.state).contract["hashes"])
 
 
+@pytest.mark.parametrize("line", ["- Decided by: owner", "- Decided by: **the owner**", "- Status: OWNER APPROVED", "- Status: approved by owner"])
+def test_planner_cannot_append_owner_attribution(line) -> None:
+    original = "## DEC-001 Existing\n- Decided by: owner\n- Status: OWNER DECISION (agent-bridge approve)\n"
+    assert not contract.protected_line_errors("Ledger", original, original + "\n## DEC-002 New\n- Decided by: planner\n- Status: PROPOSED\n", may_change_status=False, append_only=True)
+    errors = contract.protected_line_errors("Ledger", original, original + f"\n## DEC-002 New\n{line}\n", may_change_status=False, append_only=True)
+    assert any("cannot claim the owner's decision" in e for e in errors)
+
+
+def test_edit_of_invalid_utf8_prd_becomes_a_named_planner_check(repo, clock) -> None:
+    edit = change([("docs/PRD.md", "- No GUI.", "- No GUI or web screens.")])
+    eng = adopt(repo, clock, planner=[edit, edit], builder=["one", "two"], supervisor=[replan(), ok("continue"), DONE])
+    eng.cfg.project.prd.write_bytes(PRD.encode() + b"\xff")
+    eng.kickoff("go")
+    assert eng.run() == 0
+    assert "docs/PRD.md: cannot read as UTF-8" in eng.backends["planner"].sent[1]
+    assert eng.cfg.project.prd.read_bytes().endswith(b"\xff")
+
+
 
 
 def test_decide_auto_approve_stops_after_two_automatic_answers(repo, clock) -> None:

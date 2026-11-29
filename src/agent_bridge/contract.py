@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -133,17 +134,37 @@ class EditResult:
     path: Path
     before: str
     after: str
+    original: bytes | None = None
+
+    def rendered(self) -> bytes:
+        text = self.after
+        if self.original and b"\r\n" in self.original[:65536] and "\r\n" not in text:
+            text = text.replace("\n", "\r\n")
+        return text.encode("utf-8")
+
+    def before_hash(self) -> str:
+        return hashlib.sha256(self.original if self.original is not None else self.before.encode("utf-8")).hexdigest()
 
 
 class EditError(Exception):
     pass
 
 
+def _edit_source(path: Path, name: str) -> tuple[str, bytes | None]:
+    try:
+        raw = path.read_bytes()
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"), raw
+    except FileNotFoundError:
+        return "", None
+    except (OSError, UnicodeError) as e:
+        raise EditError(f"{name}: cannot read as UTF-8: {e}") from e
+
+
 def apply_edits_in_memory(cfg: Config, edits: list[Edit], allowed: list[Path]) -> list[EditResult]:
     """Check every edit against the current files and return the new contents; writes nothing."""
     allowed_set = {p.resolve() for p in allowed}
     contents: dict[Path, str] = {}
-    originals: dict[Path, str] = {}
+    originals: dict[Path, tuple[str, bytes | None]] = {}
     errors: list[str] = []
     for edit in edits:
         path = (cfg.project.repo / edit.path).resolve()
@@ -151,10 +172,8 @@ def apply_edits_in_memory(cfg: Config, edits: list[Edit], allowed: list[Path]) -
             errors.append(f"{edit.path}: not a planning document the bridge may write")
             continue
         if path not in contents:
-            try:
-                originals[path] = contents[path] = path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                originals[path] = contents[path] = ""
+            originals[path] = _edit_source(path, edit.path)
+            contents[path] = originals[path][0]
         count = contents[path].count(edit.find)
         if count != 1:
             errors.append(f"{edit.path}: FIND text occurs {count} times (it must occur exactly once): {edit.find[:120]!r}")
@@ -162,7 +181,7 @@ def apply_edits_in_memory(cfg: Config, edits: list[Edit], allowed: list[Path]) -
         contents[path] = contents[path].replace(edit.find, edit.replace, 1)
     if errors:
         raise EditError("; ".join(errors))
-    return [EditResult(p, originals[p], contents[p]) for p in contents]
+    return [EditResult(p, originals[p][0], contents[p], originals[p][1]) for p in contents]
 
 
 def unified_diff(cfg: Config, results: list[EditResult]) -> str:
@@ -179,7 +198,12 @@ def unified_diff(cfg: Config, results: list[EditResult]) -> str:
 
 def write_results(results: list[EditResult], *, root: Path | None = None) -> None:
     for r in results:
-        atomic_write_text(r.path, r.after, root=root)
+        if root is not None:
+            from agent_bridge.safe_write import atomic_write
+
+            atomic_write(root, r.path, r.rendered())
+        else:
+            atomic_write_text(r.path, r.after)
 
 
 @dataclass
@@ -194,19 +218,16 @@ _MATERIAL_SECTIONS = re.compile(r"goal|requirement|exit criteria|owner|scope|pha
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 
 
-def _section_chain(text: str, offset: int) -> list[Heading]:
-    line = text[:offset].count("\n")
+def _section_chain(heads: list[Heading], line: int) -> list[Heading]:
     chain: list[Heading] = []
-    for h in headings(text):
+    for h in heads:
         if h.line > line:
             break
         chain = [c for c in chain if c.level < h.level] + [h]
     return chain
 
 
-def _in_exit_list(text: str, offset: int) -> bool:
-    lines = text.splitlines()
-    line = text[:offset].count("\n")
+def _in_exit_list(lines: list[str], line: int) -> bool:
     for i in range(line, -1, -1):
         if _HEADING.match(lines[i]) and i != line:
             # Criteria listed under an "### Exit criteria" heading count as much as under an "Exit criteria:" label.
@@ -216,11 +237,12 @@ def _in_exit_list(text: str, offset: int) -> bool:
     return False
 
 
-def assess(cfg: Config, edits: list[Edit], planner_material: bool | None) -> Assessment:
+def assess(cfg: Config, edits: list[Edit], planner_material: bool | None, *, results: list[EditResult] | None = None) -> Assessment:
     """The bridge can only raise the planner's materiality, never lower it (DESIGN 6.6)."""
     result = Assessment(material=bool(planner_material), weakens=False)
     prd = cfg.project.prd.resolve()
     rules = {p.resolve() for p in cfg.project.rules}
+    text = next((r.before for r in results or [] if r.path == prd), None)
     for edit in edits:
         path = (cfg.project.repo / edit.path).resolve()
         result.affects |= scope_tokens(edit.find + "\n" + edit.replace)
@@ -234,28 +256,37 @@ def assess(cfg: Config, edits: list[Edit], planner_material: bool | None) -> Ass
             continue
         if path != prd:
             continue
-        text = prd.read_text(encoding="utf-8") if prd.exists() else ""
+        if text is None:
+            text, _ = _edit_source(prd, edit.path)
         offset = text.find(edit.find)
-        chain = _section_chain(text, max(offset, 0))
-        for h in chain:
-            if (token := phase_token(h.title)) is not None:
-                result.affects.add(token)
-        if any(_MATERIAL_SECTIONS.search(h.title) for h in chain):
-            result.material = True
-            result.reasons.append(f"{edit.path}: edits under {' > '.join(h.title for h in chain)}")
-        old_numbers, new_numbers = _NUMBER.findall(edit.find), _NUMBER.findall(edit.replace)
-        if old_numbers != new_numbers:
-            result.material = True
-            changed = [n for n in old_numbers if n not in new_numbers]
-            if changed:
-                result.weakens = True
-                result.reasons.append(f"{edit.path}: changes or removes numbers {changed}")
-        if offset >= 0 and _in_exit_list(text, offset):
-            removed = [ln for ln in edit.find.splitlines() if ln.strip() and ln not in edit.replace.splitlines()]
-            if removed:
+        if offset < 0:
+            continue  # The edit validation reports a missing FIND separately.
+        after = text[:offset] + edit.replace + text[offset + len(edit.find) :]
+        old_lines, new_lines = text.splitlines(), after.splitlines()
+        old_heads, new_heads = headings(text), headings(after)
+        for tag, i, j, a, b in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+            if tag == "equal":
+                continue
+            for heads, start, end in ((old_heads, i, j), (new_heads, a, b)):
+                for line in range(start, end):
+                    chain = _section_chain(heads, line)
+                    result.affects.update(token for h in chain if (token := phase_token(h.title)))
+                    if any(_MATERIAL_SECTIONS.search(h.title) for h in chain):
+                        result.material = True
+                        result.reasons.append(f"{edit.path}: edits under {' > '.join(h.title for h in chain)}")
+            old_numbers = _NUMBER.findall(" ".join(old_lines[i:j]))
+            new_numbers = _NUMBER.findall(" ".join(new_lines[a:b]))
+            if old_numbers != new_numbers:
+                result.material = True
+                if old_numbers:
+                    result.weakens = True
+                    result.reasons.append(f"{edit.path}: changes or removes numbers {old_numbers}")
+            if any(old_lines[line].strip() and _in_exit_list(old_lines, line) for line in range(i, j)):
                 result.material = True
                 result.weakens = True
                 result.reasons.append(f"{edit.path}: changes or removes exit criteria")
+        text = after
+    result.reasons = list(dict.fromkeys(result.reasons))
     return result
 
 
@@ -274,7 +305,12 @@ def _read(path: Path) -> str:
 
 
 _PROTECTED = re.compile(r"^\W*(?:Status|Decided by)\s*:", re.IGNORECASE)
-_OWNER_CLAIM = re.compile(r"OWNER DECISION|(?:approved|rejected|decided|accepted)\s+by\s+the\s+owner", re.IGNORECASE)
+_OWNER_CLAIM = re.compile(
+    r"\bowner\s+(?:decision|approved|rejected|accepted)\b|"
+    r"\b(?:approved|rejected|decided|accepted)\s+by\s*:?\W*(?:the\s+)?owner\b",
+    re.IGNORECASE,
+)
+_DECIDED_BY_OWNER = re.compile(r"^\W*decided\s+by\s*:\W*(?:the\s+)?owner\b", re.IGNORECASE)
 
 
 _ENTRY_HEADING = re.compile(r"^#{1,6}\s+(.*\S)\s*$")
@@ -313,8 +349,8 @@ def protected_line_errors(name: str, original: str, new: str, *, may_change_stat
                     remaining.remove(ln)
                 else:
                     errors.append(f"{name}: the planner may add entries, but not change, move or remove an existing line: {ln!r}")
-    for ln in after:
-        if ln not in before and _OWNER_CLAIM.search(ln):
+    for ln in Counter(after) - Counter(before):
+        if _OWNER_CLAIM.search(ln) or _DECIDED_BY_OWNER.search(ln):
             errors.append(f"{name}: the planner cannot claim the owner's decision: {ln!r}")
     return errors
 

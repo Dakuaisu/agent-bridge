@@ -106,6 +106,36 @@ def test_initial_planner_backoff_is_resumable(repo, clock, paused) -> None:
 
 
 
+
+def test_approved_crlf_edit_rehashes_written_bytes_and_preserves_other_drift(repo, clock) -> None:
+    edit = change([("docs/PRD.md", "- No GUI.", "- No GUI or web interface.")], kickoff="Apply it.")
+    eng = adopt(repo, clock, planner=[edit], builder=["done"], supervisor=[DONE])
+    p = eng.cfg.project.prd
+    p.write_bytes(PRD.replace("\n", "\r\n").encode())
+    eng.reapprove_contract()
+    eng.cfg.project.rules[0].write_text("Owner's independent drift.\n")
+    eng.decide(repo / "owner.md", text=REVIEW)
+    assert eng.run() == 0
+    final = p.read_bytes()
+    assert b"web interface.\r\n" in final
+    stored = State.load(eng.sd.state).contract["hashes"]
+    assert stored["docs/PRD.md"] == hashlib.sha256(final).hexdigest()
+    assert contract.drifted(eng.cfg, stored) == ["CLAUDE.md"]
+
+
+@pytest.mark.parametrize("body,valid", [
+    ("--- FIND ---\nold", False), ("--- REPLACE ---\nnew\n--- FIND ---\nold", False),
+    ("--- FIND ---\nold\n--- FIND ---\nagain\n--- REPLACE ---\nnew", False),
+    ("--- FIND ---\nold\n--- REPLACE ---", True),
+])
+def test_edit_distinguishes_missing_replace_from_explicit_empty(body, valid) -> None:
+    out = parse_planner(f"CHANGE: fixture\nMATERIAL: yes\nREASON: fixture\n=== EDIT docs/PRD.md ===\n{body}\n=== END EDIT ===")
+    assert bool(out.edits) is valid and bool(out.errors) is not valid
+    if valid:
+        assert out.edits[0].replace == ""
+
+
+
 def test_current_interview_questions_win_over_stale_display_files(repo) -> None:
     (repo / "bridge.toml").write_text("version = 1\n")
     sd = StateDir(repo)
@@ -123,6 +153,22 @@ def test_cost_cap_requires_finite_value(tmp_path, cap) -> None:
     cfg.write_text(f"version = 1\n[budget]\nmax_cost_usd = {cap}\n")
     with pytest.raises(ConfigError, match="budget.max_cost_usd"):
         load_config(cfg)
+
+
+
+
+def test_weakening_checks_actual_changed_lines_and_successive_versions(repo, clock) -> None:
+    eng = adopt(repo, clock, builder=[], supervisor=[])
+    path = eng.cfg.project.prd
+    initial = "## Phase 1 - Sample\nOutline\n\n### Exit criteria\n- Keep rows stable.\n"
+    path.write_text(initial)
+    lowered = initial.replace("Keep rows stable.", "Keep most rows stable.")
+    assert contract.assess(eng.cfg, [Edit("docs/PRD.md", initial.strip(), lowered.strip())], False).weakens
+    added = initial.strip() + "\n- Match the sample exactly."
+    first = Edit("docs/PRD.md", initial.strip(), added)
+    assert not contract.assess(eng.cfg, [first], True).weakens
+    second = Edit("docs/PRD.md", "- Match the sample exactly.", "- Match most of the sample.")
+    assert contract.assess(eng.cfg, [first, second], True).weakens
 
 
 @pytest.mark.parametrize("raw", [b"[]", b"null", b'{"schema":9}', b'{"schema":1,"future":{}}'])

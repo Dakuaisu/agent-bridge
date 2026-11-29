@@ -278,12 +278,15 @@ def parse_planner(raw: str) -> PlannerOutput:
             path, i = _clean_path(m.group(1)), i + 1
             find: list[str] = []
             replace: list[str] = []
+            marks: list[str] = []
             target: list[str] | None = None
             while i < len(lines) and not _EDIT_END.match(lines[i].strip()):
                 s = lines[i].strip()
                 if _FIND.match(s):
+                    marks.append("FIND")
                     target = find
                 elif _REPLACE.match(s):
+                    marks.append("REPLACE")
                     target = replace
                 elif target is not None:
                     target.append(lines[i])
@@ -292,7 +295,10 @@ def parse_planner(raw: str) -> PlannerOutput:
                 out.errors.append(f"EDIT {path}: missing === END EDIT ===")
             if not find:
                 out.errors.append(f"EDIT {path}: empty FIND")
-            out.edits.append(Edit(path, "\n".join(find), "\n".join(replace)))
+            if marks != ["FIND", "REPLACE"]:
+                out.errors.append(f"EDIT {path}: expected exactly one FIND followed by one REPLACE")
+            if i < len(lines) and find and marks == ["FIND", "REPLACE"]:
+                out.edits.append(Edit(path, "\n".join(find), "\n".join(replace)))
             i, section = i + 1, None
             continue
         n = normalize(lines[i])
