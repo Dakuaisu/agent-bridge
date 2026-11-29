@@ -6,6 +6,7 @@ a response is treated as "unknown", never as success.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -19,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +31,7 @@ from agent_bridge.statedir import atomic_write_json
 from agent_bridge.backends.base import (
     READ_ONLY_BY_INSTRUCTION,
     AuthFailed,
+    BackendError,
     BillingFailed,
     Backend,
     CancelToken,
@@ -36,14 +39,17 @@ from agent_bridge.backends.base import (
     Capabilities,
     Event,
     Health,
+    MessageTooLarge,
     QuestionAsked,
     RateLimited,
     Reply,
     SessionLimit,
+    SessionMissing,
     Timeout,
     ToolCall,
     TransientError,
     Unsupported,
+    session_missing,
 )
 from agent_bridge.backends.claude_code import child_env
 from agent_bridge.backends.proc import MonitorStop, end_child, run_streaming
@@ -54,6 +60,7 @@ DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 CONFIG_PATH = Path.home() / ".config" / "opencode" / "opencode.jsonc"
 SESSION_ID = re.compile(r"^ses_[A-Za-z0-9]+$")
 LONG_RETRY = 300
+MESSAGE_ARG_MAX = 128 * 1024 - 1
 _UNRECOGNIZED = re.compile(r"unrecognized flag|unknown argument|unknown option", re.IGNORECASE)
 V2_HELP = (
     "opencode {version} is not supported; agent-bridge needs 1.18.x. On 2.x, `run` has no --attach or --dir, "
@@ -122,6 +129,18 @@ class OpencodeDB:
         finally:
             conn.close()
         return {"id": row[0], "title": row[1], "directory": row[2]} if row else None
+
+    def titled_session(self, title: str, directory: Path) -> str | None:
+        conn = self._connect()
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute("SELECT id FROM session WHERE title = ? AND directory = ? LIMIT 2", (title, str(directory))).fetchall()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+        return rows[0][0] if len(rows) == 1 and SESSION_ID.fullmatch(rows[0][0]) else None
 
     def descendants(self, session_id: str) -> set[str]:
         """Sessions started from this one (task subagents), at any depth."""
@@ -291,6 +310,11 @@ class OpencodeBackend(Backend):
             extra=env_extra,
         )
         self.started_server_pid: int | None = None
+        self._pending_title: str | None = None
+
+    def start_session(self, title: str) -> None:
+        super().start_session(title)
+        self._pending_title = None
 
     def version_check(self) -> str:
         if not Path(self._exe).exists():
@@ -346,8 +370,18 @@ class OpencodeBackend(Backend):
             return None
 
     def abort(self) -> None:
-        if self._session_id:
-            self._safe("POST", f"/session/{self._session_id}/abort")
+        self._abort_turn()
+
+    def _abort_turn(self) -> bool:
+        return bool(self._session_id and self._safe("POST", f"/session/{self._session_id}/abort"))
+
+    def _find_started_session(self, on_session: Callable[[str], None]) -> None:
+        # An exact per-session title and directory correlate a silent client's session without
+        # querying, aborting or adopting some other session just because it is busy.
+        if not self._session_id and self._pending_title:
+            if sid := self.db.titled_session(self._pending_title, self.repo):
+                self._session_id = sid
+                on_session(sid)
 
     def _status(self) -> dict[str, Any] | None:
         data = self._safe("GET", "/session/status")
@@ -373,7 +407,11 @@ class OpencodeBackend(Backend):
         cmd = [self._exe, "run", "--attach", self.server.url, "--dir", str(self.repo), "--format", "json", "--auto", "-m", self.cfg.engine_model()]
         if self.cfg.variant:
             cmd += ["--variant", self.cfg.variant]
-        cmd += ["--session", self._session_id] if self._session_id else ["--title", self._title]
+        if self._session_id:
+            cmd += ["--session", self._session_id]
+        else:
+            self._pending_title = self._pending_title or f"{self._title} [{uuid.uuid4().hex[:12]}]"
+            cmd += ["--title", self._pending_title]
         cmd.append(message)
         return cmd
 
@@ -389,16 +427,22 @@ class OpencodeBackend(Backend):
     ) -> Reply:
         if message.lstrip().startswith("-"):
             raise TransientError("refusing a message that starts with '-': opencode would read it as a flag")
+        size = len(message.encode("utf-8"))
+        if size > MESSAGE_ARG_MAX:
+            raise MessageTooLarge(f"opencode message is {size:,} UTF-8 bytes; its argument limit is {MESSAGE_ARG_MAX:,}. Shorten the input before retrying.")
         pid = self.server.ensure()
         if pid:
             self.started_server_pid = pid
             on_event(Event("status", f"started opencode serve (pid {pid}) on {self.server.url}"))
-        if self._session_id:
+        self._find_started_session(on_session)
+        resuming = bool(self._session_id)
+        if resuming:
             status = self._status()
             if status and status.get("type") in ("busy", "retry"):
-                self.abort()
+                if not self._abort_turn() or (self._status() or {}).get("type") in ("busy", "retry"):
+                    raise TransientError(f"session {self._session_id} is still active; did not start another turn")
                 on_event(Event("status", f"session {self._session_id} was still {status.get('type')}; aborted it before sending"))
-        parser = _EventParser(on_event)
+        parser = _EventParser(on_event, session_id=self._session_id)
         started_ms = int(time.time() * 1000)
         serve_offset = self.server.serve_log.stat().st_size if self.server.serve_log.exists() else 0
         raw = open_append(self.repo, raw_path) if raw_path else None
@@ -406,12 +450,18 @@ class OpencodeBackend(Backend):
         def on_line(line: str) -> None:
             if raw:
                 raw.write(line + "\n")
+            if not parser.session_id:
+                self._find_started_session(on_session)
+                parser.session_id = self._session_id
             parser.feed(line)
-            if parser.session_id and parser.session_id != self._session_id:
+            if not self._session_id and parser.session_id:
                 self._session_id = parser.session_id
                 on_session(parser.session_id)
 
         def monitor() -> None:
+            self._find_started_session(on_session)
+            if self._session_id:
+                parser.session_id = self._session_id
             questions = self._questions()
             if questions:
                 for q in questions:
@@ -427,42 +477,51 @@ class OpencodeBackend(Backend):
                     raise MonitorStop(limit)
 
         try:
-            result = run_streaming(
-                self.command(message),
-                cwd=str(self.repo),
-                env=self.server.env,
-                stdin_text=None,
-                timeout=timeout,
-                cancel=cancel,
-                on_line=on_line,
-                monitor=monitor,
-                monitor_every=self.monitor_every,
-                on_stall=lambda s: on_event(Event("status", f"no output for {int(s // 60)} minutes; still running")),
-                on_start=self.on_process,
-            )
-        except MonitorStop as stop:
-            raise stop.error from None
+            try:
+                result = run_streaming(
+                    self.command(message),
+                    cwd=str(self.repo),
+                    env=self.server.env,
+                    stdin_text=None,
+                    timeout=timeout,
+                    cancel=cancel,
+                    on_line=on_line,
+                    monitor=monitor,
+                    monitor_every=self.monitor_every,
+                    on_stall=lambda s: on_event(Event("status", f"no output for {int(s // 60)} minutes; still running")),
+                    on_start=self.on_process,
+                )
+            except MonitorStop as stop:
+                raise stop.error from None
+            except OSError as e:
+                if e.errno == errno.E2BIG:
+                    raise MessageTooLarge(f"opencode cannot start with a {size:,}-byte message and the current environment; shorten the input") from e
+                raise TransientError(f"could not run opencode: {e}") from e
+            if result.cancelled or result.timed_out:
+                self._find_started_session(on_session)
+                detail = "the turn was aborted on the server" if self._abort_turn() else "the client ended; server abort could not be confirmed"
+                if result.cancelled:
+                    raise Cancelled(f"stop --now: {detail}")
+                raise Timeout(f"no reply within {int(timeout)}s; {detail}", partial=parser.all_text())
+            if parser.errors or result.returncode not in (0, None):
+                stderr = result.stderr.strip()
+                reason = parser.errors[0] if parser.errors else stderr
+                if resuming and (session_missing(reason) or session_missing(stderr)):
+                    raise SessionMissing((reason or stderr)[:400])
+                if _UNRECOGNIZED.search(stderr):
+                    raise Unsupported(f"opencode rejected a flag; is it still 1.18.x? {stderr[:400]}")
+                raise _classified(reason or f"opencode exited {result.returncode} with no result and no stderr", datetime.now().astimezone())
+            text = parser.all_text()
+            if not text.strip():
+                raise TransientError("opencode returned no text")
+        except BackendError as e:
+            e.cost_usd, e.usage = parser.cost_usd, parser.usage
+            raise
         finally:
             if self.on_process:
                 self.on_process(None)
             if raw:
                 raw.close()
-        if result.cancelled:
-            self.abort()
-            raise Cancelled("stop --now: the opencode turn was aborted on the server")
-        if result.timed_out:
-            self.abort()
-            raise Timeout(f"no reply within {int(timeout)}s; the turn was aborted on the server", partial=parser.all_text())
-        if parser.errors:
-            raise _classified(parser.errors[0], datetime.now().astimezone())
-        if result.returncode not in (0, None):
-            text = result.stderr.strip() or "\n".join(result.lines[-5:])
-            if _UNRECOGNIZED.search(text):
-                raise Unsupported(f"opencode rejected a flag; is it still 1.18.x? {text[:400]}")
-            raise _classified(text or f"opencode exited {result.returncode}", datetime.now().astimezone())
-        text = parser.all_text()
-        if not text.strip():
-            raise TransientError("opencode returned no text")
         served = self.db.served_models(self._session_id or "", started_ms) or parser.models
         return Reply(
             text=text,
@@ -477,7 +536,7 @@ class OpencodeBackend(Backend):
             usage=parser.usage,
         )
 
-    def _limit_from_retry(self, status: dict[str, Any], serve_offset: int) -> Exception | None:
+    def _limit_from_retry(self, status: dict[str, Any], serve_offset: int) -> BackendError | None:
         message = str(status.get("message") or "")
         reset = None
         nxt = status.get("next")
@@ -514,7 +573,7 @@ def _question_texts(found: list[dict[str, Any]]) -> list[str]:
     return out or ["(question text unavailable)"]
 
 
-def _classified(text: str, now: datetime) -> Exception:
+def _classified(text: str, now: datetime) -> BackendError:
     kind = classify(text)
     if kind == "auth":
         return AuthFailed(f"{text[:300]}. Run `claude login` (or re-enroll the pool account).")
@@ -530,9 +589,9 @@ def _classified(text: str, now: datetime) -> Exception:
 
 
 class _EventParser:
-    def __init__(self, on_event: Callable[[Event], None]) -> None:
+    def __init__(self, on_event: Callable[[Event], None], session_id: str | None = None) -> None:
         self.on_event = on_event
-        self.session_id: str | None = None
+        self.session_id = session_id
         self._steps: list[list[str]] = [[]]
         self.tools: list[ToolCall] = []
         self.errors: list[str] = []
@@ -554,8 +613,11 @@ class _EventParser:
             return
         if not isinstance(data, dict):
             return
-        if data.get("sessionID") and not self.session_id:
-            self.session_id = data["sessionID"]
+        sid = data.get("sessionID")
+        if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            sid = None
+        if sid and not self.session_id:
+            self.session_id = sid
         kind = data.get("type")
         part = data.get("part") or {}
         if kind == "step_start":
