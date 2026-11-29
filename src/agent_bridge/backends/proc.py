@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import errno
 import os
-import queue
+import selectors
 import signal
 import subprocess
 import sys
@@ -121,26 +121,43 @@ def run_streaming(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         start_new_session=True,
     )
-    lines: queue.Queue[str | None] = queue.Queue()
     err_chunks: list[str] = []
+    result = StreamResult(returncode=None, stderr="")
+    start = last_output = last_monitor = time.monotonic()
+    selector = selectors.DefaultSelector()
+    buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
 
-    def pump_out() -> None:
-        assert proc.stdout is not None
+    def emit(line: bytes, source: str) -> None:
+        nonlocal last_output
+        if source == "stderr":
+            err_chunks.append(line.decode("utf-8", "replace"))
+        elif item := line.rstrip(b"\r\n").decode("utf-8", "replace"):
+            last_output = time.monotonic()
+            result.lines.append(item)
+            on_line(item)
+
+    def read_ready(key: selectors.SelectorKey) -> bool:
         try:
-            with proc.stdout as stream:
-                for line in stream:
-                    lines.put(line.rstrip("\n"))
-        finally:
-            lines.put(None)
-
-    def pump_err() -> None:
-        assert proc.stderr is not None
-        with proc.stderr as stream:
-            for chunk in stream:
-                err_chunks.append(chunk)
+            data = os.read(key.fd, 65536)
+        except BlockingIOError:
+            return False
+        if not data:
+            selector.unregister(key.fileobj)
+            return False
+        buf = buffers[key.data]
+        buf.extend(data)
+        start_at = 0
+        while (end := buf.find(b"\n", start_at)) >= 0:
+            emit(bytes(buf[start_at : end + 1]), key.data)
+            start_at = end + 1
+        if start_at:
+            del buf[:start_at]
+        return True
 
     def feed() -> None:
         assert proc.stdin is not None
@@ -150,38 +167,34 @@ def run_streaming(
         except (BrokenPipeError, OSError):
             pass
 
-    threads = [threading.Thread(target=pump_out, daemon=True), threading.Thread(target=pump_err, daemon=True)]
-    if stdin_text is not None:
-        threads.append(threading.Thread(target=feed, daemon=True))
-    result = StreamResult(returncode=None, stderr="")
-    start = last_output = last_monitor = time.monotonic()
-    stdout_eof = False
+    sender = None
     try:
+        for name in buffers:
+            pipe = getattr(proc, name)
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ, name)
         if on_start is not None:
             on_start(proc)
-        for t in threads:
-            t.start()
+        if stdin_text is not None:
+            sender = threading.Thread(target=feed, daemon=True)
+            sender.start()
         while True:
             delay = max(0, min(poll, timeout - (time.monotonic() - start)))
-            if stdout_eof:
+            if selector.get_map():
+                for key, _ in selector.select(delay):
+                    read_ready(key)
+            elif proc.poll() is None:
                 time.sleep(delay)
-                item = ""
-            else:
-                try:
-                    item = lines.get(timeout=delay)
-                except queue.Empty:
-                    item = ""
             now = time.monotonic()
-            if item is None:
-                stdout_eof = True
-            elif item:
-                last_output = now
-                result.lines.append(item)
-                on_line(item)
             if cancel.is_set():
                 result.cancelled = True
                 break
-            if stdout_eof and proc.poll() is not None:
+            if proc.poll() is not None:
+                # Drain what's available without waiting on pipes inherited by background jobs.
+                for key in list(selector.get_map().values()):
+                    for _ in range(32):
+                        if not read_ready(key):
+                            break
                 break
             if now - start >= timeout:
                 result.timed_out = True
@@ -192,14 +205,24 @@ def run_streaming(
             if on_stall is not None and not result.stalled_warned and now - last_output > stall_after:
                 result.stalled_warned = True
                 on_stall(now - last_output)
+        for name, data in buffers.items():
+            if data:
+                emit(bytes(data), name)
+        if result.cancelled or result.timed_out or proc.returncode != 0:
+            end_child(proc)
     except BaseException as error:
         # Ctrl-C, SIGTERM (turned into KeyboardInterrupt), a monitor stop or a parser error: the agent must not
         # outlive its turn, or a resent turn would run beside it.
         end_child(proc, error=error.error if isinstance(error, MonitorStop) else error)
         raise
-    end_child(proc)
-    for t in threads:
-        t.join(timeout=5)
+    finally:
+        selector.close()
+        proc.stdout.close()
+        proc.stderr.close()
+        if sender is not None:
+            sender.join(timeout=0.1)
+        elif proc.stdin is not None:
+            proc.stdin.close()
     result.returncode = proc.returncode
     result.stderr = "".join(err_chunks)
     return result
