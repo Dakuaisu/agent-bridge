@@ -125,6 +125,7 @@ the README, under [Engines](../README.md#engines).
 | `say "..."` | an owner message, given verbatim to both agents at the next exchange |
 | `stop` / `stop --now` | stop at the next step boundary / abort the running turn too |
 | `review` | your to-do: autonomous decisions, OWNER-BLOCKED items, waiting plan changes |
+| `approve --reapprove` | explicitly accept changes to an approved contract; `approve` alone lists drift |
 | `decide docs/OWNER_REVIEW.md` | apply your decisions through the planner, then continue |
 | `report` | the owner-review report (also written at PROJECT COMPLETE) |
 | `pin --builder ID` / `pin --new-builder` | adopt or reset a session |
@@ -146,10 +147,11 @@ Optional settings in `bridge.toml`; each is in the template that `init` writes:
 - `[notify]`: a macOS notification (on by default) and/or your own `command`, when a run
   pauses, completes, or needs you. The command gets `AGENT_BRIDGE_EVENT`, `_TITLE`,
   `_MESSAGE`, `_PROJECT` and `_REPO`. For example, curl to ntfy.sh for your phone.
-- `[budget] max_cost_usd`: pauses a run once its turns add up to this much at the engines'
-  API prices. `status` and the report show the running total.
+- `[budget] max_cost_usd`: a finite, positive amount at the engines' API prices. The bridge
+  counts usage already reported by failed turns too. `status` and the report show the total.
 - `[safety] sandbox`: `auto` (the default) sandboxes a Claude Code builder on macOS;
-  `sandbox_writable` adds folders it may write to.
+  `sandbox_writable` adds folders it may write to. `check` and `run` warn if a linked
+  worktree or separate Git directory needs additional owner-configured access.
 
 Logs over 64 MB rotate when a run starts (`events.jsonl.1`, …). Ctrl-C, closing the
 terminal, or SIGTERM ends the running agent with the bridge, and `agent-bridge run`

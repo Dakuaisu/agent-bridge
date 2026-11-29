@@ -168,7 +168,9 @@ A backend never retries; the engine owns every retry and sleep decision.
   - Every message starts with a labelled line, so it can never begin with `-`. The `--`
     separator is used if the smoke test confirms 1.18.30 accepts it.
   - JSON events (`step_start`, `text`, `tool_use`, `step_finish`, `error`) are streamed.
-  - The session id is persisted from the first event, not at the end.
+  - The session id is persisted from the first event, or from a read-only lookup by a
+    unique session title and exact repo directory if the stream is still silent.
+    If neither identifies the session, timeout or stop reports an unconfirmed server abort.
 - **New sessions are created by `opencode run`.** That gives them the `question`,
   `plan_enter` and `plan_exit` deny rules (L5). A session adopted with `pin` lacks those
   rules; `pin` and `status` say so.
@@ -187,8 +189,9 @@ A backend never retries; the engine owns every retry and sleep decision.
   /session/{id}/abort?directory=REPO`, then end the client (SIGTERM, then SIGKILL after
   30 s). Before every send the session's status is read, and a busy session is aborted
   first, so retries never stack up as queued messages (L4).
-- **Reply text.** Builder: every `text` part in order, which matches the old default
-  output. Planner and supervisor: 5.5.
+- **Reply text.** Only the parent session supplies reply text and context size.
+  Child-session tool calls are audited from streamed events and read-only SQLite tool
+  records when available. Planner and supervisor select their reply as in 5.5.
 - **Served model.** The assistant messages created during the turn are read from
   `opencode.db` with `sqlite3` in `mode=ro` (URI) plus `PRAGMA query_only`. The session
   id is validated against `^ses_[A-Za-z0-9]+$` and passed as a bound parameter.
@@ -653,29 +656,37 @@ This is the OWNER_REVIEW.md flow, routed through the planner:
    docs/OWNER_REVIEW.md)`), plus a kickoff.
    - Owner decisions need no further approval.
    - Where a decision is ambiguous or conflicts with the PRD, the planner first asks
-     numbered questions with recommendations, answered as in 6.1.
+     numbered questions with recommendations, answered as in 6.1. After two automatic
+     answers, further questions wait for the owner. An answer preserves the remaining
+     `--loop` allowance.
 3. The bridge applies the edits, starts a fresh supervisor (L15), and sends the planner's
    kickoff: commit DOC and the plan changes first, work through D1..Dn in order, report
    hashes and run ids, done when the checklist holds.
 4. It then runs `--forever`, or `--loop N`, `--background` or `--no-run`.
 
-If a loop is already running, `decide` queues DOC, and it is handled at the next step
-boundary. Owner decisions supersede a builder report that was waiting for review, and an
-active wait; both are logged as events.
+`decide` requires an approved contract and captures the document's text at submission.
+A running loop receives that text at its next step boundary. Another decisions document
+is refused while an earlier one is pending. Owner decisions supersede a pending builder
+report or active wait; both are logged. Once applied, answered D-items that name autonomous
+ledger entries resolve those entries; unanswered or deferred items stay on the to-do.
 
 ### 6.8 Contract integrity
 
-- At approval, and after each applied change, the bridge records the sha256 of the PRD,
-  the rules and `bridge.toml`.
+- At approval the PRD, every configured rules file, and `bridge.toml` must exist. The bridge
+  records their SHA-256 digests and approved owner-only settings. Applying an edit to an
+  approved file updates its digest from the bytes written, including CRLF line endings.
 - It compares them before and after every builder turn (DEC-006). A change made during
   the turn goes to `review.log`, and to the supervisor as `[bridge] The builder changed
   docs/PRD.md during its turn (diff …). The contract changes only through the planner.`
-  The bridge never reverts anything itself.
+  The diff shows the change from before the turn, including changes the builder committed.
+  The bridge keeps the pre-turn copy in protected state and never reverts it itself.
 - A change made outside any turn (the owner editing a file between runs) is reported at
   the next `run` as `CONTRACT CHANGED OUTSIDE A TURN`, not blamed on the builder. The
-  owner re-approves the current files with `agent-bridge approve`.
-- A running loop never reloads `bridge.toml`. A change shows in `status` and `check`, and
-  applies at the next `run`.
+  bare `agent-bridge approve` lists the drift; `approve --reapprove` explicitly accepts it.
+- A running loop never reloads `bridge.toml`. Changing an owner-only setting prevents the
+  next run from starting until re-approved. A legacy approval without saved settings is
+  upgraded automatically when the config hash is unchanged. Other settings keep their
+  normal next-run behavior.
 
 ### 6.9 Planner sessions
 
@@ -799,7 +810,8 @@ restart the session is checked; if busy, it is aborted, and the message is resen
   - after 3 consecutive exchanges with no repo change and no active wait, the supervisor
     gets a `[bridge]` note: if the builder is waiting, use WAIT instead of acknowledging;
   - after 5, the bridge itself sleeps (30 min doubling to 2 h, X's backstop) and logs it;
-  - after `budget.max_unchanged_exchanges` (default 12), the run pauses.
+  - after `budget.max_unchanged_exchanges` (default 12), the run pauses. Resuming it starts
+    a new streak, so the next pause takes another full streak.
 
 ### 7.2 Usage limits
 
@@ -808,7 +820,8 @@ restart the session is checked; if busy, it is aborted, and the message is resen
 - If a builder turn was cut off, the resend says so: "you were cut off by a usage limit
   at 05:01; check git status and the log, then continue".
 - An unknown reset backs off 15 min, doubling to 1 h, one request per attempt.
-- 48 hours of consecutive limit sleeping pauses the run.
+- 48 hours of consecutive limit sleeping pauses the run. A resume does not restart the count:
+  the resumed turn is sent, and a further limit before a turn succeeds pauses again.
 - Sleeps show in `status` ("sleeping until 17:30, session limit, claude-code/builder").
 
 ### 7.3 Rotation (L19, L15)
@@ -865,20 +878,22 @@ Pauses, and anything the owner should review, also go to `review.log`.
   - The running turn finishes, and the pending message is saved to `unsent_reply.md` on
     every path (L13).
   - `stop --now` also aborts the running turn, and saves the message with a resume note.
-  - A new `run` clears STOP only after taking the lock.
+  - A new `run` honors STOP requests made since lock acquisition, including during
+    setup; older requests do not stop it.
 - **Read-only, reported per role** (section 2). The tripwire logs which paths changed
   during a planner or supervisor turn, not just that something changed (L10).
 - **Contract integrity** (6.8).
-- **Tool-call audit, from events.** The builder's shell commands are matched against
-  danger patterns, and hits go to `review.log` with the exact command. Prose is not
-  matched (L9). The patterns: force push; `push` when `git.push = "never"`; `reset
-  --hard`; `rm -rf` outside the repo; `DROP TABLE`; plus `safety.danger_commands`.
+- **Tool-call audit, from events.** Full shell inputs are checked, and `review.log` shows
+  a bounded excerpt containing the match. The git checks recognize global options and
+  flag order for force push, prohibited push, hard reset, and clean of ignored files.
+  Other checks include `rm -rf` outside the repo, `DROP TABLE`, and `safety.danger_commands`.
 - **The builder stays in the repo (L22).** After each builder turn, its tool calls are
   checked for paths under `/Users/` (or the owner's home) outside the repo:
   - a write there (a write or edit tool, or a shell command that commits, adds, moves,
     removes or redirects) pauses the run, so the owner can check the other place first
     (DEC-013);
-  - a read there is only reported.
+  - a read there is only reported. An outside write names the resolved target.
+  - loss, replacement or truncation of an existing audit log during a builder turn is reported.
 - **Git checks** after each builder turn:
   - new commits whose message carries `Co-Authored-By` or AI attribution are flagged;
   - so are commits whose author differs from the repo's local `user.email`;
@@ -970,7 +985,8 @@ An outside audit reproduced each finding below with a script; each fix has a tes
     owner.
   - Per-turn cost and token usage go into the events, `status` and the report. They are API prices,
     which a subscription does not bill.
-  - `budget.max_cost_usd` caps a run.
+  - `budget.max_cost_usd` caps a run, including cost already reported by a failed turn.
+    A Claude Code turn without a result has no known cost.
   - Logs over 64 MB rotate at a run's start, and `status` and `logs` read only the tail.
 - **Designed earlier, now built.**
   - The planner rotates at `planner_max_context_tokens`.
@@ -1073,7 +1089,8 @@ engine's default unless `variant` is set (DEC-015).
 Fixed internal constants (documented, not configurable):
 - reply cap 24,000 chars;
 - backoff 60 s to 30 min;
-- a pause after 3 timeouts, 3 questions or 10 errors in a row;
+- a pause after 3 timeouts, 3 questions or 10 errors in a row; a resume does not restart the
+  count, so the resumed turn is sent and a further failure of the same kind pauses again;
 - a 15 s poll interval;
 - a 2-minute reset margin.
 
@@ -1105,6 +1122,13 @@ Repository artifacts stay in `.bridge/`, so migration keeps the logs.
 
 `init` and `new` add `.bridge/` to `.gitignore`, and `.omo/` when a role uses opencode. Both
 are excluded from the repo snapshots behind the tripwire and the change counter (DEC-014).
+A snapshot holds HEAD, the `git status` code of each path, a hash of each file's section of
+`git diff HEAD` (against the empty tree before the first commit; as bytes, in any encoding;
+the `index` line names the new content, binary files included), and the size and change times
+of each untracked file `git status` lists. That
+last part costs one `lstat` per untracked path and reads no file content, so a rewritten
+untracked file counts as a change, and so does a `touch`; git-ignored files are not listed and
+cost nothing.
 
 The per-repo control directory is outside the repo, under
 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/repos/<repo-name>-<hash>/`.

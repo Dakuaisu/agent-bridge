@@ -115,7 +115,7 @@ until `docs/SUPERVISOR.md` exists. Steps 1, 3 and 7 below still need you.
 8. Start the project as described in section 3.
 
 Changing `bridge.toml`, `CLAUDE.md` or the PRD after step 6 needs a re-approval:
-`agent-bridge approve` (UI: `a`). A supervisor session reads `docs/SUPERVISOR.md` only
+`agent-bridge approve --reapprove` (UI: `a`, then confirm). A supervisor session reads `docs/SUPERVISOR.md` only
 when it starts, so after changing it start a fresh one: `agent-bridge pin
 --new-supervisor`.
 
