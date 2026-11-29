@@ -139,7 +139,10 @@ def ask(prompt: str) -> bool:
 def confirm_each(sd: StateDir):
     def confirm(verdict: str, reply: str) -> str | None:
         print("=" * 70 + f"\nVERDICT: {verdict}\n" + "-" * 70 + f"\n{reply}\n" + "=" * 70)
-        choice = input("[enter] send   e edit   n discard > ").strip().lower()
+        try:
+            choice = input("[enter] send   e edit   n discard > ").strip().lower()
+        except EOFError as e:
+            raise ConfirmationUnavailable from e
         if choice == "n":
             return None
         if choice == "e":
@@ -408,6 +411,8 @@ def cmd_decide(a: argparse.Namespace) -> int:
 
 
 def cmd_run(a: argparse.Namespace) -> int:
+    if a.background and a.confirm_each:
+        raise runtime.UsageError("--confirm-each needs owner input and cannot be combined with --background")
     repo, cfg, sd = load_project(a)
     if a.background:
         argv = [x for x in sys.argv[1:] if x != "--background"] if a._argv is None else [x for x in a._argv if x != "--background"]

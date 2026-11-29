@@ -176,6 +176,27 @@ def test_current_interview_questions_win_over_stale_display_files(repo) -> None:
     assert "current batch" in ProjectWatcher(repo).refresh().questions
 
 
+
+def test_manual_confirmation_survives_eof_without_regenerating_reply(repo, clock, monkeypatch) -> None:
+    eng = make_engine(repo, clock, builder=["first", "second"], supervisor=[ok("continue"), DONE])
+    assert run("run", "--background", "--confirm-each", "--repo", str(repo)) == 2
+    eng.confirm = cli.confirm_each(eng.sd)
+
+    def closed(*_):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+    eng.kickoff("go")
+    assert eng.run() == 3 and "continue" in eng.sd.unsent.read_text()
+    assert len(eng.backends["builder"].sent) == 1
+    eng.confirm = None
+    assert eng.run() == 3
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    eng.confirm = cli.confirm_each(eng.sd)
+    assert eng.run() == 0
+    assert "continue" in eng.backends["builder"].sent[1] and len(eng.backends["supervisor"].sent) == 2
+
+
 @pytest.mark.parametrize("cap", ["nan", "+inf", "-inf"])
 def test_cost_cap_requires_finite_value(tmp_path, cap) -> None:
     cfg = tmp_path / "bridge.toml"

@@ -938,6 +938,10 @@ class Engine:
         st = self.st
         backend = self.backends["supervisor"]
         review = st.review or {}
+        if raw := review.get("confirmation"):
+            if self.confirm is None:
+                return self._hold_confirmation(raw, review)
+            return self._deliver_supervisor(parse_supervisor(raw, now=self.now(), system_local=isinstance(self.clock, RealClock)), review)
         if not review.get("counted"):
             st.exchange += 1
             review["exchange"] = st.exchange
@@ -1103,10 +1107,25 @@ class Engine:
         if st.phase != "SUPERVISOR_TURN":
             self.save()
             return None
+        return self._deliver_supervisor(out, review)
+
+    def _hold_confirmation(self, raw: str, review: dict[str, Any]) -> int:
+        review["confirmation"] = raw
+        self.st.review = review
+        atomic_write_text(self.sd.unsent, raw, root=self.sd.repo)
+        return self.pause("manual confirmation", f"reply saved to {self.sd.unsent}; run `agent-bridge run --confirm-each` with input to review it", resume="SUPERVISOR_TURN")
+
+    def _deliver_supervisor(self, out: SupervisorOutput, review: dict[str, Any]) -> int | None:
+        st = self.st
         reply_text = out.reply or ""
         note = ""
         if self.confirm is not None:
-            decided = self.confirm(verdict, reply_text)
+            try:
+                decided = self.confirm(out.verdict or "(no verdict)", reply_text)
+            except ConfirmationUnavailable:
+                return self._hold_confirmation(out.raw, review)
+            if review.pop("confirmation", None):
+                unlink(self.sd.repo, self.sd.unsent)
             if decided is None:
                 self.save()
                 self.j.console("Discarded by the owner; the supervisor drafts again on the next run.")
