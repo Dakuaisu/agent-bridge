@@ -440,7 +440,8 @@ def alerts_card(cv: Canvas, y: int, x: int, h: int, w: int, snap: Snapshot) -> N
     cv.panel(y, x, h, w, Style(238), T.PANEL_BG, title=" ALERTS ", title_style=T.WARN.b(), right=f" {len(snap.warnings)} " if snap.warnings else None, right_style=T.DIM)
     items = snap.warnings[-(h - 2) :] if h > 2 else []
     if not items:
-        cv.put(y + 1, x + 2, "✓ none since the last launch", T.FAINT)
+        text = "✓ none since the last launch" if snap.warnings_cutoff_known else "✓ no retained warnings (launch unknown)"
+        cv.put(y + 1, x + 2, text, T.FAINT)
         return
     from agent_bridge.tui.model import _BAD, _GOOD
 

@@ -93,7 +93,9 @@ def read_events(path: Path, tail_bytes: int | None = None) -> list[dict[str, Any
         if not line:
             continue
         try:
-            records.append(json.loads(line))
+            event = json.loads(line)
+            if isinstance(event, dict):
+                records.append(event)
         except json.JSONDecodeError:
             continue
     return records

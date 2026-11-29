@@ -141,6 +141,8 @@ class State:
     plan_change_seq: int = 0
     change_settlements: dict[str, str] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=dict)
+    first_launch: str | None = None
+    last_launch: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> State:

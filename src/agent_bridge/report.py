@@ -13,10 +13,9 @@ from typing import Any, Final
 
 from agent_bridge import owner
 from agent_bridge.config import Config, format_duration
-from agent_bridge.journal import read_events
 from agent_bridge.protocol import display_token
 from agent_bridge.repo import Repo
-from agent_bridge.statedir import StateDir, atomic_write_text, read_json
+from agent_bridge.statedir import StateDir, atomic_write_text
 
 WARNING_GROUPS = [
     ("Tripwire: a read-only role's turn changed the repo or used write tools", re.compile(
@@ -151,10 +150,9 @@ def render_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, repor
     repo = Repo(cfg.project.repo)
     link = Linker(repo, report_dir)
     contract_info = state.contract or {}
-    changes = [read_json(p) for p in sorted((sd.plan / "changes").glob("PC-*.json"))]
-    found = owner.collect(cfg.project.decisions, [cfg.project.open_items], [c for c in changes if isinstance(c, dict)])
-    events = read_events(sd.events)
-    first = next((e["ts"] for e in events), None)
+    changes = sd.plan_changes(state.blocked)
+    found = owner.collect(cfg.project.decisions, [cfg.project.open_items], changes)
+    first = state.first_launch
     lines = [f"# Owner-review report: {cfg.project.name}", "", f"Generated {now:%Y-%m-%d %H:%M} by agent-bridge from the repo, the ledger and `.bridge/`.", ""]
 
     lines += ["## 1. Summary", ""]
@@ -178,6 +176,8 @@ def render_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, repor
     if first:
         started = datetime.fromisoformat(first)
         lines.append(f"- Wall time since the first launch: {format_duration(int((now - started).total_seconds()))} (from {first})")
+    else:
+        lines.append("- Wall time since the first launch: unknown (no saved first launch)")
     for role in ("planner", "supervisor", "builder"):
         r = cfg.role(role)
         enforced = "n/a (writes)" if role == "builder" else ("enforced: --tools Read,Grep,Glob" if r.engine == "claude-code" else "read-only by instruction only")

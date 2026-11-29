@@ -19,7 +19,7 @@ from agent_bridge.backends.opencode import OpencodeBackend, version_warning
 from agent_bridge.clock import RealClock, iso
 from agent_bridge.config import CONFIG_NAME, ROLES, Config, load_config
 from agent_bridge.engine import State, new_pending
-from agent_bridge.journal import Journal
+from agent_bridge.journal import Journal, read_events
 from agent_bridge.live import foreground_printer
 from agent_bridge.planner import ContractEngine
 from agent_bridge.repo import Repo
@@ -277,6 +277,16 @@ def run_owned(engine: ContractEngine, argv: list[str], body: Callable[[], int]) 
     """Prepare and run the loop while the caller holds the project lock."""
     restore = interrupt_on_signals()
     try:
+        started = iso(engine.now())
+        st = engine.st
+        events_path = engine.sd.events
+        if (not st.first_launch and not st.last_launch and not st.sessions and st.exchange == 0
+                and not events_path.with_name("events.jsonl.1").exists()
+                and (not events_path.exists() or events_path.stat().st_size <= 65536)
+                and not any(e.get("kind") == "launch" for e in read_events(events_path, tail_bytes=65536))):
+            st.first_launch = started
+        st.last_launch = started
+        engine.save()
         rotated = rotate_logs(engine.sd)
         engine.j.launch_marker(argv)
         if rotated:

@@ -476,7 +476,7 @@ def status_info(cfg, sd: StateDir) -> dict[str, Any]:
             open_turn = e
         elif e["kind"] in ("turn_end", "turn_error") and open_turn and e.get("role") == open_turn.get("role"):
             open_turn = None
-    last_launch = next((e["ts"] for e in reversed(events) if e["kind"] == "launch"), None)
+    last_launch = st.last_launch or next((e["ts"] for e in reversed(events) if e.get("kind") == "launch"), None)
     warnings = review_warnings(sd.review_log, last_launch)
     backends = runtime._factory(cfg, sd)
     roles = {}
@@ -518,6 +518,7 @@ def status_info(cfg, sd: StateDir) -> dict[str, Any]:
         "unchanged_streak": st.counters.get("unchanged", 0),
         "max_unchanged": cfg.budget.max_unchanged_exchanges,
         "warnings_since_launch": [f"{ts} {title}" for ts, title in warnings],
+        "warnings_cutoff_known": last_launch is not None,
         "phases_done": st.phases_done,
         "usage": st.usage,
         "max_cost_usd": cfg.budget.max_cost_usd,
@@ -563,7 +564,8 @@ def format_status(i: dict[str, Any]) -> str:
         out.append(f"usage:        {u['turns']} turns, {cost}{cap}; on a subscription this is not what you are billed")
     out.append(f"budget:       unchanged streak {i['unchanged_streak']}/{i['max_unchanged'] or 'off'}")
     warnings = i["warnings_since_launch"]
-    out.append(f"warnings:     {len(warnings)} since the last launch" + ("".join(f"\n  - {w}" for w in warnings[-5:]) if warnings else ""))
+    scope = "since the last launch" if i.get("warnings_cutoff_known") else "retained (last launch unknown)"
+    out.append(f"warnings:     {len(warnings)} {scope}" + ("".join(f"\n  - {w}" for w in warnings[-5:]) if warnings else ""))
     return "\n".join(out)
 
 

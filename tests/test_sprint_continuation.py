@@ -226,6 +226,31 @@ def test_manual_fresh_builder_retires_once_and_receives_handoff(repo, clock, fak
 
 
 
+def test_report_and_watchers_use_persisted_launch_dates(repo, clock, fakes, monkeypatch) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    monkeypatch.setattr(runtime, "start_caffeinate", lambda *_: None)
+    first = eng.now()
+    runtime.run_owned(eng, ["run"], lambda: 0)
+    clock.advance(86400)
+    eng.j.review("Fixture old warning")
+    clock.advance(86400)
+    monkeypatch.setattr(runtime, "rotate_logs", lambda sd: rotated(sd))
+
+    def rotated(sd):
+        sd.events.rename(sd.events.with_name("events.jsonl.1"))
+        return ["events.jsonl"]
+
+    runtime.run_owned(eng, ["run"], lambda: 0)
+    eng.sd.events.write_text('{"kind":"fixture","ts":"2026-10-08T12:01:00+05:30"}\n')
+    st = State.load(eng.sd.state)
+    report = render_report(eng.cfg, eng.sd, st, now=eng.now() + timedelta(days=1), report_dir=eng.sd.repo)
+    assert first.isoformat() in report and "3d" in report
+    assert not cli.status_info(eng.cfg, eng.sd)["warnings_since_launch"]
+    snap = ProjectWatcher(repo).refresh()
+    assert snap.warnings_cutoff_known and not snap.warnings
+
+
+
 def test_log_snapshot_reads_only_the_tail_and_keeps_partial_line(capsys) -> None:
     class Counted(io.BytesIO):
         count = 0

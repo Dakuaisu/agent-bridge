@@ -221,6 +221,7 @@ class Snapshot:
     roles: dict[str, RoleView] = field(default_factory=dict)
     lines: list[Line] = field(default_factory=list)
     warnings: list[tuple[str, str]] = field(default_factory=list)
+    warnings_cutoff_known: bool = False
     todo: dict[str, list[owner.TodoItem]] = field(default_factory=dict)
     changes: list[dict[str, Any]] = field(default_factory=list)
     drift: list[str] = field(default_factory=list)
@@ -416,9 +417,11 @@ class ProjectWatcher:
         self._read_events()
         snap.lines = list(self.lines)
         snap.last_event = self._last_event
-        if self._changed("review", self.sd.review_log) or self._cache.get("launch") != self._last_launch:
-            self._cache["launch"] = self._last_launch
-            self._cache["warnings"] = review_warnings(self.sd.review_log, self._last_launch)
+        launch = st.last_launch or self._last_launch
+        snap.warnings_cutoff_known = launch is not None
+        if self._changed("review", self.sd.review_log) or self._cache.get("launch") != launch:
+            self._cache["launch"] = launch
+            self._cache["warnings"] = review_warnings(self.sd.review_log, launch)
         snap.warnings = self._cache.get("warnings", [])
         changes_dir = self.sd.plan / "changes"
         if self._changed("changes", changes_dir, sd.trusted_changes, sd.state):
