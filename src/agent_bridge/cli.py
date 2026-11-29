@@ -795,6 +795,8 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
 
 
 def cmd_ui(a: argparse.Namespace) -> int:
+    if a.config is not None:
+        raise runtime.UsageError("ui discovers bridge.toml in the selected project; --config is supported by the CLI commands only")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise runtime.UsageError("the UI needs a terminal; scripts use the subcommands (`agent-bridge --help`)")
     from agent_bridge.tui.app import run_tui

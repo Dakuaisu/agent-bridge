@@ -132,6 +132,24 @@ def test_dashboard_worker_imports_installed_bridge_in_isolated_mode(repo) -> Non
     assert Path(result.stdout.strip()).is_file() and not Path(result.stdout.strip()).is_relative_to(repo)
 
 
+@pytest.mark.parametrize("stage", ["adopt", "draft", "reapprove"])
+def test_approval_checks_all_rules_before_recording_state(repo, clock, stage) -> None:
+    eng = adopt(repo, clock, builder=[], supervisor=[], planner=[])
+    old = eng.st.contract
+    if stage != "reapprove":
+        eng.st.contract = None
+    eng.cfg.path.write_text("version = 1\n[project]\nrules = ['CLAUDE.md', 'extra.md']\n")
+    ledger = eng.cfg.project.decisions.read_bytes()
+    with pytest.raises(PlanError, match="extra.md"):
+        if stage == "reapprove":
+            eng.reapprove_contract()
+        else:
+            eng.approve_plan(adopt=stage == "adopt")
+    assert eng.cfg.project.decisions.read_bytes() == ledger
+    assert eng.st.contract == (old if stage == "reapprove" else None)
+    app = app_for(repo)
+    app.act_plan()
+    assert "extra.md" in [tab.title for tab in app.modals[-1].tabs]
 
 
 def test_approved_crlf_edit_rehashes_written_bytes_and_preserves_other_drift(repo, clock) -> None:
@@ -198,6 +216,34 @@ def test_bad_settlement_ids_report_failure_and_mixed_dispositions_are_refused(re
     output = capsys.readouterr().out
     assert all(f"{pc}: not a plan change" in output for pc in ["PC-001", "PC-002"])
 
+
+def test_ui_loads_diff_and_template_under_configured_worktree(repo, tmp_path, monkeypatch) -> None:
+    worktree = tmp_path / "checkout"
+    worktree.mkdir()
+    (worktree / "docs").mkdir()
+    (repo / "bridge.toml").write_text(f'version = 1\n[project]\nrepo = {json.dumps(str(worktree))}\n')
+    sd = StateDir(worktree)
+    sd.ensure()
+    State(contract={}, blocked={"changes": {"PC-001": ["R-1"]}, "phases": {}}).save(sd.state)
+    (sd.plan / "changes" / "PC-001.diff").write_text("worktree diff\n")
+    app = app_for(repo)
+    app.change_picker()
+    app.key("enter")
+    assert "worktree diff" in app.modals[-1].tabs[0].load()
+    app.modals.clear()
+    app.act_decide()
+    form = app.modals[-1]
+    form.buttons[1].action(form, app)
+    job = app.runner.jobs[-1]
+    assert job.argv[-2:] == ["--config", str(repo / "bridge.toml")]
+    expected = worktree / "docs/OWNER_REVIEW.md"
+    expected.touch()
+    job.code = 0
+    job.then(job)
+    assert app.editor[1] == expected
+    app.editor = None
+    form.fields[0].edit.text = "docs/OTHER.md"
+    assert str(expected) in job.then(job) and app.editor is None
 
 
 def test_current_interview_questions_win_over_stale_display_files(repo) -> None:
@@ -354,6 +400,35 @@ def test_engine_port_only_edit_preserves_roles_and_sessions(repo, clock, fakes) 
     cfg = load_config(eng.cfg.path)
     assert cfg.opencode.port == 4113 and cfg.roles == eng.cfg.roles
     assert State.load(eng.sd.state).sessions == eng.st.sessions
+
+
+def test_dashboard_completion_toasts_read_the_job_project_state(repo, clock) -> None:
+    eng = adopt(repo, clock, planner=[], builder=[], supervisor=[])
+    eng.st.phase = "INTERVIEW"
+    eng.save()
+    app = app_for(repo)
+    app.act_answer()
+    form = app.modals[-1]
+    form.buttons[0].action(form, app)
+    answer = app.runner.jobs[-1]
+    answer.code = 3
+    assert "more questions" in answer.then(answer)
+    eng.st.phase = "PLAN_REVIEW"
+    eng.save()
+    assert "plan is drafted" in answer.then(answer)
+    eng.st.phase = "PLANNING"
+    eng.save()
+    assert answer.then(answer) is None
+
+    app.runner.jobs.clear()
+    app.act_engines()
+    form = app.modals[-1]
+    next(field for field in form.fields if getattr(field, "label", "") == "Builder").edit.text = "claude-code:fixture-model"
+    form.buttons[0].action(form, app)
+    settings = app.runner.jobs[-1]
+    eng.cfg.project.prd.write_text("Owner's independent drift.\n")
+    settings.code = 0
+    assert "review still required" in settings.then(settings)
 
 
 def test_snapshot_preserves_distinct_non_utf8_path_identities(tmp_path, monkeypatch) -> None:

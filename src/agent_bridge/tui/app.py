@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge import contract, registry
-from agent_bridge.config import CLAUDE_EFFORTS, ENGINES, ROLES
+from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, load_config
+from agent_bridge.engine import State
+from agent_bridge.planner import planning_phase
+from agent_bridge.statedir import control_dir
 from agent_bridge.live import render_event
 from agent_bridge.protocol import display_token
 from agent_bridge.tui import draw as D
@@ -161,6 +164,10 @@ class App:
     def repo(self) -> Path:
         return self.snap.root
 
+    @property
+    def work_repo(self) -> Path:
+        return self.snap.cfg.project.repo if self.snap.cfg else self.repo
+
     def project_rows(self) -> list[ProjectRow]:
         rows = []
         here = self.home_root.resolve()
@@ -232,6 +239,10 @@ class App:
         self._refresh_at = 0.0
 
     def launch(self, label: str, argv: list[str], *, cwd: Path | None = None, then: Callable[[Job], str | None] | None = None, starts: bool = False) -> None:
+        cfg = self.snap.cfg
+        targets_current = all(Path(value).resolve() == self.repo for flag, value in zip(argv, argv[1:]) if flag == "--repo")
+        if cfg and targets_current and (cwd is None or cwd == self.repo) and (self.work_repo != self.repo or cfg.path != self.repo / CONFIG_NAME) and "--config" not in argv:
+            argv = [*argv, "--config", str(cfg.path)]
         try:
             self.runner.start(label, argv, cwd=cwd or self.repo, then=then)
         except OSError as e:
@@ -449,7 +460,7 @@ class App:
             return "the planner is waiting for your answers: press i"
         if st.phase == "PLAN_REVIEW":
             return "the plan waits for your approval: press a"
-        if st.contract is None and st.phase not in PLANNER_PHASES:
+        if st.contract is None and planning_phase(st) not in PLANNER_PHASES:
             return "there is no approved contract yet: a adopts one"
         return None
 
@@ -623,9 +634,20 @@ class App:
         doc = DocField(questions, rows=12)
         answers = TextField("Answers", rows=6, placeholder="Answer by number. Anything you leave out, the planner decides with its recommendation.")
         repo = str(self.repo)
+        state_path = control_dir(self.work_repo) / "state.json"
 
         def drafted(job: Job) -> str | None:
-            return "◆ The plan is drafted: v reads it, a approves it" if job.code == 3 else None
+            if job.code != 3:
+                return None
+            try:
+                phase = State.load(state_path).phase
+            except ValueError:
+                return None
+            if phase == "PLAN_REVIEW":
+                return "◆ The plan is drafted: v reads it, a approves it"
+            if phase == "INTERVIEW":
+                return "◆ The planner has more questions: press i"
+            return None
 
         def send(text: str) -> Callable[[Form, App], None]:
             def go(form: Form, app: App) -> None:
@@ -662,7 +684,7 @@ class App:
                     "RE-APPROVE THE CONTRACT",
                     f"Changed since the last approval: {', '.join(s.drift)}. Re-approving records the current files as the "
                     "approved contract, with an owner entry in the ledger.",
-                    [Button("Re-approve", lambda m, a: (a.close(m), a.launch("re-approve", ["approve", "--repo", repo]))), close],
+                    [Button("Re-approve", lambda m, a: (a.close(m), a.launch("re-approve", ["approve", "--reapprove", "--repo", repo]))), close],
                 )
             )
         else:
@@ -726,6 +748,7 @@ class App:
     def change_picker(self) -> None:
         changes = self.snap.waiting_changes
         repo = str(self.repo)
+        work_repo = self.work_repo
         rows = [(f"{c.get('id')}  {c.get('title', '')}", "weakens" if c.get("weakens") else "material" if c.get("material") else "", Style(214)) for c in changes]
 
         def detail(i: int) -> str:
@@ -735,7 +758,7 @@ class App:
             return f"{c.get('title')}\n\nReason: {c.get('reason', '')}\nAffects: {affects or '—'}\nWhy it waits for you: {why or '—'}\nDiff: {c.get('diff')}"
 
         def show_diff(i: int, app: App) -> None:
-            path = self.repo / str(changes[i].get("diff", ""))
+            path = work_repo / str(changes[i].get("diff", ""))
             app.push(Viewer([Tab(changes[i].get("id", "diff"), lambda: _read(path), path=None, kind="diff")], title="PLAN CHANGE"))
 
         def approve(i: int, app: App) -> None:
@@ -767,7 +790,7 @@ class App:
         summary = self.watcher.sd.plan / "plan.md"
         if self.snap.state.phase == "PLAN_REVIEW" and summary.exists():
             tabs.append(Tab("Summary", lambda: _read(summary)))
-        for title, path in (("PRD", p.prd), (p.rules[0].name, p.rules[0]), ("Ledger", p.decisions), ("Open items", p.open_items), ("bridge.toml", cfg.path)):
+        for title, path in (("PRD", p.prd), *((p.name, p) for p in p.rules), ("Ledger", p.decisions), ("Open items", p.open_items), ("bridge.toml", cfg.path)):
             tabs.append(Tab(title, lambda path=path: _read(path), path=path, kind="text" if path.suffix == ".toml" else "md"))
         actions = [("a", "approve", lambda v, a: (a.close(v), a.approve_plan()))] if self.snap.state.phase == "PLAN_REVIEW" else []
         self.push(Viewer(tabs, title="THE PLAN", actions=actions))
@@ -775,29 +798,40 @@ class App:
     def act_decide(self) -> None:
         if not self.guard(self.why_decide):
             return
-        docs = sorted((self.repo / "docs").glob("OWNER_REVIEW*.md"), key=lambda p: p.stat().st_mtime)
-        default = docs[-1].relative_to(self.repo).as_posix() if docs else "docs/OWNER_REVIEW.md"
+        work_repo = self.work_repo
+        docs = sorted((work_repo / "docs").glob("OWNER_REVIEW*.md"), key=lambda p: p.stat().st_mtime)
+        default = docs[-1].relative_to(work_repo).as_posix() if docs else "docs/OWNER_REVIEW.md"
         path = LineField("Decisions doc", default)
         auto = ToggleField("Let the planner answer its own questions with its recommendations")
         note = NoteField("Write D-items and a 'Done when' list. The planner turns them into plan changes recorded as OWNER DECISIONS, then the loop runs.")
         repo = str(self.repo)
 
         def target() -> Path:
-            return (self.repo / path.value.strip()).resolve()
+            return (work_repo / path.value.strip()).resolve()
 
         def apply(form: Form, app: App) -> None:
             if not target().exists():
                 form.error = f"{path.value} does not exist: write a template first"
                 return
-            argv = ["decide", path.value.strip(), "--repo", repo] + (["--auto-approve"] if auto.value else [])
+            arg = path.value.strip() if str(work_repo) == repo else str(target())
+            argv = ["decide", arg, "--repo", repo] + (["--auto-approve"] if auto.value else [])
             app.close(form)
             app.launch("decide", argv, starts=True)
 
         def template(form: Form, app: App) -> None:
-            if target().exists():
-                app.edit_file(target())
+            dest = target()
+            if dest.exists():
+                app.edit_file(dest)
                 return
-            app.launch("template", ["review", "--template", path.value.strip(), "--repo", repo], then=lambda j: (app.edit_file(target()) if j.code == 0 else None) or None)
+
+            def finished(job: Job) -> str | None:
+                if job.code != 0:
+                    return None
+                if str(app.repo) == repo and form in app.modals and target() == dest:
+                    app.edit_file(dest)
+                return f"✓ Template written: {dest}"
+
+            app.launch("template", ["review", "--template", path.value.strip(), "--repo", repo], then=finished)
 
         self.push(
             Form(
@@ -919,7 +953,8 @@ class App:
                     form.error = f"{role}: write ENGINE:MODEL, with ENGINE one of {', '.join(ENGINES)}"
                     return
             changed_efforts = {r: field.value for r, field in efforts.items() if field.value != current_efforts[r]}
-            if roles == current and not changed_efforts:
+            changed_port = port.visible() and bool(port.value.strip()) and port.value.strip() != str(cfg.opencode.port or "")
+            if roles == current and not changed_efforts and not changed_port:
                 form.error = "nothing changed"
                 return
             argv = ["engines", *[x for r in ROLES for x in (f"--{r}", roles[r])]]
@@ -932,7 +967,16 @@ class App:
             argv += ["--repo", repo]
 
             def done(job: Job) -> str | None:
-                return "✓ engines changed and re-approved" if job.code == 0 else None
+                if job.code != 0:
+                    return None
+                try:
+                    current_cfg = load_config(cfg.path)
+                    approved = State.load(control_dir(current_cfg.project.repo) / "state.json").contract
+                    if approved and contract.drifted(current_cfg, approved.get("hashes", {})):
+                        return "Engines updated; review still required"
+                except (OSError, ValueError):
+                    return None
+                return None  # report the CLI's actual outcome
 
             app.close(form)
             app.launch("engines", argv, then=done)
@@ -983,7 +1027,7 @@ class App:
 
         def create(form: Form, app: App) -> None:
             path = resolved()
-            if path in (Path.home(), Path("/")) or len(path.parts) < 3:
+            if path in (Path.home().resolve(), Path("/")) or len(path.parts) < 3:
                 form.error = "choose a project folder, not your home folder"
                 return
             if path.exists() and not path.is_dir():
