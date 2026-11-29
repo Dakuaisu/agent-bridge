@@ -557,8 +557,12 @@ class Engine:
         before = self.repo.snapshot()
         self.before_builder_turn()
         started = self.now()
+        audit_before = self._audit_file_stats()
         try:
-            reply = self._send("builder", message)
+            try:
+                reply = self._send("builder", message)
+            finally:
+                self._check_audit_files(audit_before)
         except BackendError as e:
             p["in_flight"] = False
             self.save()
@@ -771,6 +775,23 @@ class Engine:
     def after_builder_audit(self, before: Snapshot, after: Snapshot) -> list[str]:
         """Contract drift during the turn, as notes for the supervisor; filled by the planner layer."""
         return []
+
+    def _audit_file_stats(self) -> dict[str, tuple[int, int, int]]:
+        stats = {}
+        for path in (self.sd.review_log, self.sd.loop_log, self.sd.events):
+            try:
+                st = path.lstat()
+                stats[path.name] = (st.st_dev, st.st_ino, st.st_size)
+            except OSError:
+                continue
+        return stats
+
+    def _check_audit_files(self, before: dict[str, tuple[int, int, int]]) -> None:
+        after = self._audit_file_stats()
+        lost = [name for name, old in before.items() if name not in after or after[name][:2] != old[:2] or after[name][2] < old[2]]
+        if lost:
+            self.j.review(f"AUDIT FILES REMOVED, REPLACED OR TRUNCATED DURING BUILDER TURN at exchange {self.st.exchange}",
+                          ", ".join(lost) + "\nBefore-and-after checks do not identify who made the changes.")
 
     def _audit_builder(self, reply: Reply, before: Snapshot, after: Snapshot) -> None:
         patterns = list(DEFAULT_DANGER) + [(p, "safety.danger_commands") for p in self.cfg.safety.danger_commands]

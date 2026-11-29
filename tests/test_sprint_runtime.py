@@ -42,6 +42,17 @@ def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> N
     assert "OWNER INPUT SET ASIDE (00-say.json)" in review_log(repo)
 
 
+def test_builder_turn_reports_lost_audit_files(repo, clock, monkeypatch) -> None:
+    eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
+    readings = iter([{"review.log": (1, 1, 10), "loop.log": (1, 2, 20), "events.jsonl": (1, 3, 30)},
+                     {"loop.log": (1, 2, 15), "events.jsonl": (1, 3, 45)}])
+    monkeypatch.setattr(eng, "_audit_file_stats", lambda: next(readings))
+    eng.kickoff("go")
+    assert eng.run() == 0
+    log = review_log(repo)
+    assert "AUDIT FILES REMOVED, REPLACED OR TRUNCATED" in log and "review.log, loop.log" in log
+
+
 def test_sandbox_preflight_names_git_metadata_outside_its_roots(repo, clock, monkeypatch) -> None:
     cfg = "[safety]\nsandbox = 'on'\n"
     eng = make_engine(repo, clock, builder=[], supervisor=[], planner=[], toml=cfg)
