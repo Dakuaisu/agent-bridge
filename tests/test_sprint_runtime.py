@@ -62,6 +62,26 @@ def test_unreadable_inbox_item_is_kept_and_later_say_runs(repo, clock, bad) -> N
     assert "OWNER INPUT SET ASIDE (00-say.json)" in review_log(repo)
 
 
+@pytest.mark.parametrize("escalate", [False, True])
+def test_terminal_supervisor_directives_preserve_phase_boundary(repo, clock, escalate) -> None:
+    result = "VERDICT: verified\nSCOPE: none\nPHASE COMPLETE: Phase 1\n"
+    if escalate:
+        result += "ESCALATE: owner check needed\nWAIT FOR FILE notes.md\nROTATE BUILDER\n"
+    else:
+        result = "PROJECT COMPLETE\n" + result
+    eng = adopt(repo, clock, builder=["report"], supervisor=[result + "REPLY:\nContinue."], toml="mode = 'escalate'\n")
+    eng.kickoff("go")
+    assert eng.run() == (3 if escalate else 0)
+    st = State.load(eng.sd.state)
+    assert st.phase == ("PAUSED" if escalate else "COMPLETE")
+    assert st.phases_done[0]["phase"] == "Phase 1" and st.phases_done[0]["dec"].startswith("DEC-")
+    assert "Phase 1 complete" in (repo / "docs/DECISIONS.md").read_text()
+    assert "PHASE COMPLETE: Phase 1" in review_log(repo)
+    if escalate:
+        assert st.rotate["builder"] == "ROTATE BUILDER from the supervisor"
+        assert st.wait is None and "WAIT IGNORED AT ESCALATION" in review_log(repo)
+
+
 def test_builder_turn_reports_lost_audit_files(repo, clock, monkeypatch) -> None:
     eng = make_engine(repo, clock, builder=["report"], supervisor=[DONE])
     readings = iter([{"review.log": (1, 1, 10), "loop.log": (1, 2, 20), "events.jsonl": (1, 3, 30)},

@@ -1081,8 +1081,16 @@ class Engine:
         st.feed = []
         st.supervisor_head = self.repo.head()
         if out.complete:
+            if out.phase_complete:
+                self._phase_complete(out.phase_complete)
             return self._complete(out)
         if out.escalate and self.cfg.project.mode == "escalate":
+            if out.phase_complete:
+                self._phase_complete(out.phase_complete)
+            if out.rotate_builder:
+                st.rotate["builder"] = "ROTATE BUILDER from the supervisor"
+            if out.wait or (review.get("wait") and not out.no_wait):
+                self.j.review(f"WAIT IGNORED AT ESCALATION at exchange {n}", "The escalation takes precedence over the wait.")
             st.pending = new_pending(supervisor=out.reply)
             st.review = None
             return self.pause("escalation", out.escalate, resume="BUILDER_TURN")
