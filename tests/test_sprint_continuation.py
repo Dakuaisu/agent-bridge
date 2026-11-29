@@ -210,6 +210,20 @@ def test_current_interview_questions_win_over_stale_display_files(repo) -> None:
     assert "current batch" in ProjectWatcher(repo).refresh().questions
 
 
+def test_manual_fresh_builder_retires_once_and_receives_handoff(repo, clock, fakes) -> None:
+    eng = adopt(repo, clock, builder=[], supervisor=[], planner=[])
+    eng.kickoff("go")
+    eng.st.sessions["builder"] = {"engine": "claude-code", "id": "old", "closed": False}
+    eng.save()
+    atomic_write_json(eng.sd.sessions, [{"id": "old", "retired": None}])
+    assert run("pin", "--new-builder", "--repo", str(repo)) == 0
+    fakes.scripts["builder"], fakes.scripts["supervisor"] = ["done"], [DONE]
+    assert run("run", "--repo", str(repo)) == 0
+    assert "requested a fresh builder via pin" in fakes.backends["builder"].sent[0]
+    rows = json.loads(eng.sd.sessions.read_bytes())
+    assert len([r for r in rows if r["id"] == "old" and r.get("retired")]) == 1
+
+
 
 def test_manual_confirmation_survives_eof_without_regenerating_reply(repo, clock, monkeypatch) -> None:
     eng = make_engine(repo, clock, builder=["first", "second"], supervisor=[ok("continue"), DONE])

@@ -599,7 +599,10 @@ def _pin_owned(a: argparse.Namespace, cfg: Config, sd: StateDir) -> int:
         if getattr(a, f"new_{role}"):
             info = st.sessions.get(role) or {}
             st.sessions[role] = {**info, "closed": True}
-            st.rotate.pop(role, None)
+            if role == "builder" and info.get("id"):
+                st.rotate[role] = "the owner requested a fresh builder via pin"
+            else:
+                st.rotate.pop(role, None)
             print(f"{role}: the next turn starts a fresh session")
             changed = True
         sid = getattr(a, role)
