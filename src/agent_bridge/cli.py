@@ -22,13 +22,13 @@ from typing import Any
 from agent_bridge import __version__, contract, owner, registry, runtime
 from agent_bridge.backends.claude_code import neutral_dir
 from agent_bridge.clock import RealClock, iso
-from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, Config, ConfigError, load_config, render_config_template
+from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, Config, ConfigError, format_moment, load_config, render_config_template
 from agent_bridge.engine import ConfirmationUnavailable, State, StateError
 from agent_bridge.journal import LOG_TAIL_BYTES, TRUNCATED_LINE, log_tail, read_events
 from agent_bridge.live import format_seconds, render_event
 from agent_bridge.planner import ContractEngine, PlanError
 from agent_bridge.protocol import display_token
-from agent_bridge.report import review_warnings, write_report
+from agent_bridge.report import review_warnings, usage_lines, write_report
 from agent_bridge.statedir import LockHeld, StateDir, atomic_write_json, atomic_write_text, lock_holder, read_json
 
 EXIT_OK, EXIT_USAGE, EXIT_PAUSED = 0, 2, 3
@@ -497,7 +497,8 @@ def status_info(cfg, sd: StateDir) -> dict[str, Any]:
     turn = None
     if open_turn and holder:
         started = datetime.fromisoformat(open_turn["ts"])
-        last = datetime.fromisoformat(events[-1]["ts"])
+        # Heartbeats ("no output for 30 minutes") are not activity.
+        last = datetime.fromisoformat(next(e["ts"] for e in reversed(events) if e.get("type") != "status"))
         turn = {"role": open_turn.get("role"), "running_s": (t - started).total_seconds(), "last_event_s": (t - last).total_seconds()}
     return {
         "project": cfg.project.name,
@@ -676,6 +677,20 @@ def cmd_review(a: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_usage(a: argparse.Namespace) -> int:
+    _, _, sd = load_project(a)
+    st = State.load(sd.state)
+    if a.json:
+        print(json.dumps(st.usage, indent=2))
+    else:
+        print("\n".join(usage_lines(st.usage, open_sessions=open_sessions(st))))
+    return EXIT_OK
+
+
+def open_sessions(st: State) -> set[str]:
+    return {s["id"] for s in st.sessions.values() if s.get("id") and not s.get("closed")}
+
+
 def cmd_report(a: argparse.Namespace) -> int:
     repo, cfg, sd = load_project(a)
     sd.ensure()
@@ -818,15 +833,15 @@ def _when(value: str, flag: str) -> str:
     return f"{moment:%Y-%m-%d %H:%M}" + (f":{moment:%S}" if moment.second else "")
 
 
-def _schedule_lines(cfg: Config) -> list[str]:
+def schedule_lines(cfg: Config) -> list[str]:
     stop = cfg.budget.stop_at
-    lines = [f"{'stop at:':<12} {f'{stop:%Y-%m-%d %H:%M}' if stop else 'not set (runs until PROJECT COMPLETE or a pause)'}"]
+    lines = [f"{'stop at:':<12} {format_moment(stop) if stop else 'not set (runs until PROJECT COMPLETE or a pause)'}"]
     for role in ROLES:
         b = cfg.role(role)
         lines.append(f"{role + ':':<12} {b.engine} {b.engine_model()}" + (f" (effort {_effort_text(b.variant)})" if b.variant else ""))
         if after := cfg.switches.get(role):
             r = after.role
-            lines.append(f"{'  from':<12} {after.at:%Y-%m-%d %H:%M}: {r.engine} {r.engine_model()}" + (f" (effort {_effort_text(r.variant)})" if r.variant else ""))
+            lines.append(f"{'  from':<12} {format_moment(after.at)}: {r.engine} {r.engine_model()}" + (f" (effort {_effort_text(r.variant)})" if r.variant else ""))
     return lines
 
 
@@ -844,7 +859,7 @@ def cmd_schedule(a: argparse.Namespace) -> int:
             raise runtime.UsageError(f"--no-{role}-switch cannot be combined with the other --{role}-switch flags")
         changing = changing or setting or removing
     if not changing:
-        for line in _schedule_lines(cfg):
+        for line in schedule_lines(cfg):
             print(line)
         print('\nchange with, for example: agent-bridge schedule --stop-at 04:00 --supervisor-switch-at 04:00 --supervisor-switch-to opencode:openai/astra   (UI: t)')
         return EXIT_OK
@@ -875,7 +890,7 @@ def _change_schedule_owned(cfg: Config, sd: StateDir, a: argparse.Namespace) -> 
         if switch_at is None and switch_to is None and switch_effort is None:
             continue
         current = cfg.switches.get(role)
-        at = _when(switch_at, f"--{role}-switch-at") if switch_at is not None else (f"{current.at:%Y-%m-%d %H:%M}" if current else None)
+        at = _when(switch_at, f"--{role}-switch-at") if switch_at is not None else (format_moment(current.at) if current else None)
         if switch_to is not None:
             engine, sep, model = switch_to.partition(":")
             if not sep or engine not in ENGINES or not model.strip():
@@ -903,13 +918,13 @@ def _change_schedule_owned(cfg: Config, sd: StateDir, a: argparse.Namespace) -> 
         raise runtime.UsageError(f"could not rewrite {cfg.path.name}: {e}; edit it by hand") from None
     except ConfigError as e:
         raise runtime.UsageError("; ".join(e.problems)) from None
-    if _schedule_lines(new_cfg) == _schedule_lines(cfg) and new_cfg.opencode.port == cfg.opencode.port:
+    if schedule_lines(new_cfg) == schedule_lines(cfg) and new_cfg.opencode.port == cfg.opencode.port:
         print("nothing to change: the schedule is already set that way")
         return EXIT_OK
     st = State.load(sd.state)
     drift_before = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
     atomic_write_text(cfg.path, text, root=sd.repo)
-    for line in _schedule_lines(new_cfg):
+    for line in schedule_lines(new_cfg):
         print(line)
     if port is not None:
         print(f"{'opencode:':<12} port {port}")
@@ -918,7 +933,7 @@ def _change_schedule_owned(cfg: Config, sd: StateDir, a: argparse.Namespace) -> 
             print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve --reapprove`")
         else:
             engine = runtime.build_engine(new_cfg, sd, live=False, echo=False)
-            summary = "; ".join(" ".join(line.split()) for line in _schedule_lines(new_cfg))
+            summary = "; ".join(" ".join(line.split()) for line in schedule_lines(new_cfg))
             for line in engine.reapprove_contract(title="Schedule changed by the owner", reason=f"Schedule: {summary}.", via="agent-bridge schedule"):
                 print(line)
     return EXIT_OK
@@ -1196,6 +1211,9 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{role}-effort", metavar="VALUE",
             help=f"effort for the {role}: Claude Code ({', '.join(CLAUDE_EFFORTS)}) or an opencode variant; 'default' clears",
         )
+
+    p = command("usage", cmd_usage, "turns and API-price cost for the project, the last run, each role and each session")
+    p.add_argument("--json", action="store_true")
 
     p = command("schedule", cmd_schedule, "show or change when the run stops and when a role switches model")
     p.add_argument("--stop-at", metavar="WHEN", help='pause the run at this time: "04:00" (the next one), "2026-12-02 04:00", or none')

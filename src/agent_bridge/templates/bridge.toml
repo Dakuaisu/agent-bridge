@@ -77,7 +77,9 @@ danger_commands = []                     # extra regexes over the builder's shel
 caffeinate = true                        # macOS: keep the machine awake while running
 sandbox = "auto"                         # macOS: the Claude Code builder may write only in the repo, temp and tool caches (owner-only)
 # sandbox_writable = ["~/.my-tool"]      # extra folders the builder may write to
+model_mismatch = "warn"                  # warn | pause, when another model than the configured one served a turn
 
 [notify]                                 # when a run pauses, completes, or needs you
 desktop = true                           # macOS notification
+quiet_after = "30m"                      # tell you when a running turn has printed nothing for this long
 # command = "curl -s -d \"$$AGENT_BRIDGE_TITLE: $$AGENT_BRIDGE_MESSAGE\" https://ntfy.sh/my-topic"

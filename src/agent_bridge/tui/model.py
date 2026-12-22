@@ -7,7 +7,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -205,6 +205,7 @@ class RoleView:
     doing: str = ""
     guard: str = ""
     switch: str = ""
+    quiet_since: datetime | None = None
 
 
 @dataclass
@@ -226,6 +227,7 @@ class Snapshot:
     todo: dict[str, list[owner.TodoItem]] = field(default_factory=dict)
     changes: list[dict[str, Any]] = field(default_factory=list)
     drift: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
     phases: list[tuple[str, str]] = field(default_factory=list)
     questions: str = ""
     plan_summary: str = ""
@@ -275,6 +277,7 @@ class ProjectWatcher:
         self._doing: dict[str, str] = {}
         self._last_launch: str | None = None
         self._last_event: datetime | None = None
+        self._last_activity: datetime | None = None
         self._cache: dict[str, Any] = {}
         root = str(self.root)
         self._prefixes = sorted({root + "/", root.removeprefix("/private") + "/"}, key=len, reverse=True)
@@ -343,6 +346,8 @@ class ProjectWatcher:
     def _ingest(self, e: dict[str, Any]) -> None:
         kind, role = e.get("kind"), e.get("role")
         self._last_event = _ts(e.get("ts")) or self._last_event
+        if kind == "turn_start" or kind == "agent" and e.get("type") != "status":
+            self._last_activity = _ts(e.get("ts")) or self._last_activity
         if kind == "launch":
             self._last_launch = e.get("ts")
             self._open_turn = None
@@ -451,16 +456,23 @@ class ProjectWatcher:
         if self._changed("todo", *docs):
             try:
                 self._cache["todo"] = owner.collect(p.decisions, [p.open_items], self._cache.get("changes", []))
-            except (OSError, ValueError):
+                self._cache["unread_todo"] = []
+            except (OSError, ValueError) as e:
                 self._cache["todo"] = {}
+                self._cache["unread_todo"] = [f"owner to-do: {e}"]
+                self._stamp.pop("todo", None)
         snap.todo = self._cache.get("todo", {})
         files = cfg.contract_files()
         if self._changed("drift", self.sd.state, *files):
             try:
                 self._cache["drift"] = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
-            except OSError:
+                self._cache["unread_drift"] = []
+            except OSError as e:
                 self._cache["drift"] = []
+                self._cache["unread_drift"] = [f"contract check: {e}"]
+                self._stamp.pop("drift", None)
         snap.drift = self._cache.get("drift", [])
+        snap.unread = [*self._cache.get("unread_todo", []), *self._cache.get("unread_drift", [])]
         if self._changed("phases", self.sd.state, p.prd):
             try:
                 text = p.prd.read_text(encoding="utf-8", errors="replace")
@@ -486,9 +498,14 @@ class ProjectWatcher:
         moment = datetime.now().astimezone()
         for role in ROLES:
             rc = cfg.role_at(role, moment)
+            after = cfg.switches.get(role)
+            if role == active and self._open_turn and after and self._open_turn.get("engine") == cfg.role(role).describe():
+                rc = cfg.role(role)  # a turn that started before the switch finishes on the old model
             switch = ""
-            if (after := cfg.switches.get(role)) and moment < after.at:
-                switch = f"→ {short_model(after.role.engine_model()).split('/')[-1]} {after.at:%H:%M}"
+            if after and rc != after.role:
+                at = after.at.astimezone()
+                when = "next turn" if moment >= at else f"{at:%H:%M}" if at - moment < timedelta(days=1) else f"{at:%m-%d %H:%M}"
+                switch = f"→ {when} {short_model(after.role.engine_model()).split('/')[-1]}"
             guard = ""
             if role == "builder":
                 read_only = "writes"
@@ -510,6 +527,7 @@ class ProjectWatcher:
                 doing=self._doing.get(role, "") if role == active else "",
                 guard=guard,
                 switch=switch,
+                quiet_since=self._last_activity if role == active and self._open_turn else None,
             )
         return out
 
@@ -568,6 +586,13 @@ def planning_action(s: Snapshot) -> PlanningAction | None:
     return None
 
 
+def stop_passed(s: Snapshot) -> str | None:
+    stop = s.cfg.budget.stop_at if s.cfg else None
+    if stop is None or datetime.now().astimezone() < stop:
+        return None
+    return f"The stop time ({stop.astimezone():%m-%d %H:%M}) has passed, so a run would pause at once. «t» moves or clears it."
+
+
 def next_step(s: Snapshot, starting: bool = False) -> tuple[str, str]:
     """One sentence for the owner, with «k» marking keys, and a tone: info, warn, bad or good."""
     st = s.state
@@ -590,6 +615,8 @@ def next_step(s: Snapshot, starting: bool = False) -> tuple[str, str]:
     if waiting:
         ids = ", ".join(c.get("id", "?") for c in waiting)
         return f"{ids} waits for your approval. «a» to decide.", "warn"
+    if (passed := stop_passed(s)) and not s.holder and st.phase != "COMPLETE":
+        return passed, "warn"
     if st.phase == "PAUSED":
         reason, detail = pause.get("reason", ""), one_line(pause.get("detail", ""))[:160]
         if reason == "stop":

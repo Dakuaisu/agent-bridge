@@ -34,6 +34,7 @@ class BackendError(Exception):
         self.message = message
         self.cost_usd: float | None = None
         self.usage: dict[str, int] = {}
+        self.tool_calls: list[ToolCall] = []
 
 
 class RateLimited(BackendError):
@@ -231,6 +232,7 @@ class Backend(ABC):
         self._title = f"{project} {self.role}"
         self.system_prompt: str | None = None
         self.on_process: Callable[[Any], None] | None = None
+        self.quiet_after = 1800.0
 
     @property
     def session_id(self) -> str | None:
@@ -271,6 +273,9 @@ class Backend(ABC):
         on_session: Callable[[str], None],
         raw_path: Path | None = None,
     ) -> Reply: ...
+
+    def _quiet(self, on_event: Callable[[Event], None], seconds: float) -> None:
+        on_event(Event("status", f"no output for {int(seconds // 60)} minutes; still running", data={"quiet_s": int(seconds)}))
 
     def abort(self) -> None:
         """Stop the in-flight turn for real (server-side where there is a server)."""

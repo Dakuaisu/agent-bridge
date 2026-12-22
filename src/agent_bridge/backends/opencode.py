@@ -502,6 +502,14 @@ class OpencodeBackend(Backend):
                     self.abort()
                     raise MonitorStop(limit)
 
+        def on_stall(seconds: float) -> bool:
+            since = int((time.time() - seconds) * 1000)
+            if self._session_id and self.db.child_tool_parts(self._session_id, since):
+                on_event(Event("status", f"no output for {int(seconds // 60)} minutes; a subagent is working"))
+                return True
+            self._quiet(on_event, seconds)
+            return False
+
         try:
             try:
                 result = run_streaming(
@@ -514,7 +522,8 @@ class OpencodeBackend(Backend):
                     on_line=on_line,
                     monitor=monitor,
                     monitor_every=self.monitor_every,
-                    on_stall=lambda s: on_event(Event("status", f"no output for {int(s // 60)} minutes; still running")),
+                    stall_after=self.quiet_after,
+                    on_stall=on_stall,
                     on_start=self.on_process,
                 )
             except MonitorStop as stop:
@@ -542,6 +551,9 @@ class OpencodeBackend(Backend):
                 raise TransientError("opencode returned no text")
         except BackendError as e:
             e.cost_usd, e.usage = parser.cost_usd, parser.usage
+            for sid, part in self.db.child_tool_parts(self._session_id or "", started_ms):
+                parser.tool(part, sid, child=True, from_db=True)
+            e.tool_calls = parser.tools
             raise
         finally:
             if self.on_process:

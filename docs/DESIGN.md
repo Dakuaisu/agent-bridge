@@ -18,7 +18,7 @@ The failure IDs (L1–L21, C1–C6) refer to `docs/INVENTORY.md`.
 - One tool, installed once, that plans, builds and supervises work in any repo: one
   `bridge.toml` per project, no per-project Python.
 - Three roles (planner, supervisor, builder). Each runs on either engine (opencode
-  1.18.x or Claude Code) with its own model, in any combination.
+  or Claude Code) with its own model, in any combination.
 - The plan is the contract. The owner approves `docs/PRD.md` and `CLAUDE.md` before
   anything is built. After that the plan changes only through the planner, and
   materially only with the owner.
@@ -145,15 +145,11 @@ Normalized errors (all subclass `BackendError`):
 
 A backend never retries; the engine owns every retry and sleep decision.
 
-### 4.2 OpencodeBackend (1.18.x)
+### 4.2 OpencodeBackend
 
-- **Version gate.** `opencode --version` must match `opencode.accept` (default `1.18`).
-  - When a role uses opencode, anything else raises `Unsupported` before any model call.
-    The message explains why 2.x is refused (no `--attach`/`--dir`, the omo plugin
-    cannot load, Anthropic bills third-party apps from extra usage) and how to pin
-    1.18.30.
-  - When no role uses it, `init`, `run` and `check` still warn if the installed
-    opencode is not 1.18.x, so switching a role to it later is not a surprise.
+- **Version.** Any version is accepted (`opencode.accept = "*"`); a prefix such as `"1.19"` pins one.
+  - When a role uses opencode, a version outside the pin raises `Unsupported` before any model call.
+  - When no role uses it, `init`, `run` and `check` warn if the installed opencode is outside the pin.
   - All three warn if `~/.config/opencode/opencode.jsonc` lacks `"autoupdate": false`.
   - Any "Unrecognized flag" in stderr is `Unsupported`, never transient (L6).
 - **Server.**
@@ -1045,7 +1041,7 @@ timeout = "3h"
 
 # [opencode]                             # only when a role uses opencode
 # port = 4099                            # required then (no default; DEC-001); one per project; init picks a free one
-# accept = "1.18"
+# accept = "*"                           # any version; "1.19" pins one
 
 [billing]
 mode = "subscription"                    # subscription | api-key   (owner-only)
@@ -1076,9 +1072,11 @@ danger_commands = []                     # extra regexes over builder shell comm
 caffeinate = true                        # macOS
 sandbox = "auto"                         # auto | on | off; owner-only (8.4)
 # sandbox_writable = []                  # extra writable folders for the builder
+model_mismatch = "warn"                  # warn | pause
 
 [notify]                                 # 8.4
 desktop = true
+quiet_after = "30m"                      # alert when a running turn prints nothing for this long
 # command = "..."                        # gets AGENT_BRIDGE_EVENT, _TITLE, _MESSAGE, _PROJECT, _REPO
 ```
 
@@ -1152,7 +1150,7 @@ Every command takes `--repo PATH` (default: the cwd's git root) and `--config PA
 | `approve [PC-n …] [--reject PC-n --reason TEXT] [--done PHASE … [--reason TEXT]] [--forever \| --loop N \| --background \| --no-run]` | Approve the plan in `PLAN_REVIEW`, adopt an existing contract, or approve or reject waiting plan changes (6.4, 6.6). `--done` records phases finished before agent-bridge as complete: an OWNER DECISION ledger entry each, never claimed as verified (DEC-019). |
 | `decide DOC [--auto-approve] [--forever \| --loop N \| --background \| --no-run]` | Owner decisions through the planner (6.7). |
 | `init [--planner E:M] [--supervisor E:M] [--builder E:M] [--port N] [--name NAME] [--write-rules] [--adopt-legacy]` | For an existing repo: write `bridge.toml` from the text template (detecting existing docs, and picking a free port if a role uses opencode), add `.bridge/` (and `.omo/` when a role uses opencode) to `.gitignore`, and suggest the `AGENTS.md` symlink. It warns if the installed opencode is not 1.18.x (4.2). `--write-rules` adds the generated block to `CLAUDE.md` and prints the diff. `--adopt-legacy` imports an old `tools/bridge.py` `.bridge/` folder (section 16). Never overwrites `bridge.toml`. |
-| `run [--forever \| --loop N] [--kickoff MSG\|@file] [--new-supervisor] [--new-builder] [--confirm-each] [--background]` | Run the loop on the approved contract. With neither `--forever` nor `--loop`, one exchange. At start it warns if opencode is not 1.18.x, and refuses if a role uses it (4.2). `--kickoff` is an owner message. `--confirm-each` shows each supervisor reply for send, edit or discard (the old manual mode). `--background` detaches, writes to `console.log`, and prints the pid. |
+| `run [--forever \| --loop N] [--kickoff MSG\|@file] [--new-supervisor] [--new-builder] [--confirm-each] [--background]` | Run the loop on the approved contract. With neither `--forever` nor `--loop`, one exchange. At start it warns if opencode is outside `opencode.accept`, and refuses if a role uses it (4.2). `--kickoff` is an owner message. `--confirm-each` shows each supervisor reply for send, edit or discard (the old manual mode). `--background` detaches, writes to `console.log`, and prints the pid. |
 | `status [--json]` | See below. |
 | `stop [--now]` | 8.2. |
 | `pin --planner ID \| --supervisor ID \| --builder ID \| --new-planner \| --new-supervisor \| --new-builder` | Adopt or reset a session. It checks that the session belongs to this repo, and refuses while a bridge is running. |
@@ -1161,6 +1159,8 @@ Every command takes `--repo PATH` (default: the cwd's git root) and `--config PA
 | `report [--out PATH]` | Write the owner-review report now (6.10). It is also written automatically at PROJECT COMPLETE. |
 | `logs [-f] [--transcript \| --review \| --console \| --serve \| --events] [-n N]` | Default: rendered events. `-f` follows. |
 | `engines [--planner E:M] [--supervisor E:M] [--builder E:M] [--port N]` | With no flags, shows each role's engine and model. With flags, rewrites only those roles' lines in `bridge.toml` (comments kept), turns on `[opencode] port` when a role needs it, validates the result, closes sessions on the old engine, and re-approves the contract with an "Engines changed by the owner" ledger entry. When other contract files also changed since approval it re-approves nothing and says so. Refused while a bridge runs. The UI's `e` uses it. |
+| `schedule [--stop-at WHEN] [--ROLE-switch-at WHEN --ROLE-switch-to E:M --ROLE-switch-effort V] [--no-ROLE-switch]` | With no flags, shows the stop time and each role's switch. With flags, rewrites them in `bridge.toml` and re-approves the contract, like `engines`. |
+| `usage [--json]` | Turns and API-price cost: project, last run, each role, each session. |
 | `ui [--all]` | The terminal UI (section 18). `agent-bridge` with no arguments opens it when stdin and stdout are terminals, and prints the help otherwise. |
 | `check` | Config; binaries and versions; `autoupdate`; auth (`claude auth status`); the server port; read-only per role; git identity; `.gitignore`; `AGENTS.md`; contract hashes and drift; the configured docs. No model calls. |
 

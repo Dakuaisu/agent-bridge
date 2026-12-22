@@ -40,6 +40,7 @@ _ROUTINE_REVIEW_HEADING: Final = re.compile(
     r"|PHASE COMPLETE: .+ \(verified by the supervisor at exchange [0-9]+\)"
     r"|PROJECT COMPLETE at exchange [0-9]+"
     r"|(?:BUILDER|PLANNER) ROTATED \(.+\)"
+    r"|(?:BUILDER|SUPERVISOR|PLANNER) SWITCHED"
 )
 
 
@@ -127,6 +128,34 @@ def review_entries(path: Path, since: str | None) -> list[tuple[str, str]]:
 def review_warnings(path: Path, since: str | None) -> list[tuple[str, str]]:
     """Read warnings without removing routine approvals or milestones from the audit."""
     return [(ts, title) for ts, title in review_entries(path, since) if not _ROUTINE_REVIEW_HEADING.fullmatch(title)]
+
+
+def _money(entry: dict[str, Any]) -> str:
+    return f"${entry['cost_usd']:.2f}" if "cost_usd" in entry else "not reported"
+
+
+def usage_lines(usage: dict[str, Any], *, open_sessions: set[str] | None = None) -> list[str]:
+    """Lifetime, current-run, per-role and per-session usage; the sessions and the untracked rest add up to the lifetime."""
+    if not usage.get("turns"):
+        return ["No agent turns recorded yet."]
+    run = usage.get("run") or {}
+    out = [f"{'project':<12} {usage['turns']:>5} turns  {_money(usage):>13}"]
+    if run.get("turns"):
+        out.append(f"{'last run':<12} {run['turns']:>5} turns  {_money(run):>13}  since {str(run.get('started', ''))[:16].replace('T', ' ')}")
+    out += ["", "BY ROLE"]
+    for role, r in (usage.get("roles") or {}).items():
+        tokens = f"  {r.get('input_tokens', 0) + r.get('cache_read_input_tokens', 0) + r.get('cache_creation_input_tokens', 0):,} in / {r.get('output_tokens', 0):,} out"
+        out.append(f"{role:<12} {r.get('turns', 0):>5} turns  {_money(r):>13}{tokens}")
+    sessions = usage.get("sessions") or {}
+    out += ["", "BY SESSION (newest first)"]
+    for sid, s in reversed(sessions.items()):
+        state = "" if open_sessions is None or sid in open_sessions else "  retired"
+        out.append(f"{s['role']:<12} {s['turns']:>5} turns  {_money(s):>13}  {s.get('model', '?')}  {sid}{state}")
+    turns = usage["turns"] - sum(s["turns"] for s in sessions.values())
+    if turns > 0:
+        rest = usage.get("cost_usd", 0.0) - sum(s.get("cost_usd", 0.0) for s in sessions.values())
+        out.append(f"{'(earlier)':<12} {turns:>5} turns  {_money({'cost_usd': max(0.0, rest)}) if 'cost_usd' in usage else 'not reported':>13}  before sessions were tracked")
+    return [*out, "", "Costs are the engines' API prices. On a subscription this is not what you are billed."]
 
 
 def write_report(cfg: Config, sd: StateDir, state: Any, *, now: datetime, out: Path | None = None) -> Path:

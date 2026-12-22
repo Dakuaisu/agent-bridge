@@ -47,6 +47,8 @@ that weakens a threshold always does.
 - **Builder rotation:** by default, a verified PHASE COMPLETE starts a fresh builder session.
 - **For unattended runs:** an optional `verify` command after each builder turn, notifications, a
   cost cap, and a report at PROJECT COMPLETE.
+- **Schedules:** a time to stop, and a time from which each role runs on another engine or model.
+- **Usage:** turns and API-price cost per role, session and run.
 - **Resumable:** a stopped run resumes where it left off; `loop.log` keeps every message as delivered.
 - **A terminal UI,** and every action is also a subcommand.
 - **Python 3.12+, standard library only.**
@@ -54,8 +56,8 @@ that weakens a threshold always does.
 ## Quick start
 
 You need Python 3.12 or newer and git; the `claude` CLI, logged in (`claude auth status`), for any
-role on Claude Code; and opencode **1.18.x** (tested with 1.18.30), with `"autoupdate": false`, for
-any role on opencode. 2.x is refused.
+role on Claude Code; and opencode for any role on opencode. Any version is accepted; it needs
+`opencode run` with `--attach`, `--dir` and `--auto` (1.18 and 1.19 have them).
 
 ```
 git clone https://github.com/Dakuaisu/agent-bridge.git && cd agent-bridge
@@ -78,7 +80,7 @@ terminal UI. Existing repos, the UI's keys and every command: [docs/USAGE.md](do
 
 ## Engines
 
-Each role runs on **Claude Code** (`claude -p`) or **opencode 1.18.x**. Every role defaults to Claude
+Each role runs on **Claude Code** (`claude -p`) or **opencode**. Every role defaults to Claude
 Code: planner `claude-fable-5-1` at `max` effort, supervisor `claude-fable-5-1` at `xhigh`, builder
 `claude-opus-5-5`. Override per role with `ENGINE:MODEL` on `init` or `new`, or later with
 `agent-bridge engines` (UI: `e`). These combinations were set up with `init` and passed `check` on
@@ -154,7 +156,8 @@ the project.
   `Co-Authored-By` despite the rules; the bridge logged `COMMIT ATTRIBUTION`.
 - **Phases must be `Phase N` headings** for the bridge to track them (current phase, the
   all-phases-verified hint). Phase plans in tables work for the supervisor, without those aids.
-- **opencode 2.x is not supported:** the flags this uses were removed there.
+- **opencode 2.x is untested.** A version without the flags this uses stops the run with an error
+  that names them. `[opencode] accept = "1.19"` pins a version.
 - **Shared logins.** If the `claude` login expires mid-run, the bridge pauses with "run
   `claude login`". It never logs in for you.
 - **The terminal UI is keyboard-only,** so your terminal's text selection keeps working. In tmux

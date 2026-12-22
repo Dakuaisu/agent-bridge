@@ -2,7 +2,7 @@
 
 Running log of findings from Agent Bridge sessions. Add new findings here with evidence, a suggested change, and a way to verify it. Keep confirmed bugs separate from proposals. Logging an item does not authorize implementation.
 
-**Status:** AB-001, AB-002 and AB-004 are fixed. Local index changes remain visible; they are not attributed to the agent without evidence. AB-005 is partially implemented: the TUI plan-approval dialog defaults to one exchange and requires confirmation for an unlimited run. Detached approvals and decisions preserve an explicit exchange limit. Milestone checkpoints and per-role estimates remain open. All other items below remain open.
+**Status:** AB-001, AB-002 and AB-004 are fixed. Local index changes remain visible; they are not attributed to the agent without evidence. AB-005 is partially implemented: the TUI plan-approval dialog defaults to one exchange and requires confirmation for an unlimited run. Detached approvals and decisions preserve an explicit exchange limit. Milestone checkpoints remain open; per-role estimates are shown by `agent-bridge usage` (UI: `u`). AB-008 and AB-011 are fixed. AB-007 is partially implemented: a quiet turn alerts the owner after `[notify] quiet_after`, the dashboard and `status` show the quiet time without counting heartbeats, and opencode subagent tool calls count as activity; a pause/recovery policy and provider-retry detection in the display remain open. All other items below remain open.
 
 ## AB-001: Show interviews and plan approvals in the OWNER panel
 

@@ -37,6 +37,8 @@ In a terminal, that opens the terminal UI on the current folder's project:
 | `p` | report |
 | `l` | logs |
 | `e` | change engines, models and effort per role |
+| `t` | schedule: a stop time, and model switches per role; read-only while a run is going |
+| `u` | usage: turns and API-price cost per role and session |
 | `:` | every command |
 | `?` | help |
 | `q` | quit |
@@ -127,6 +129,8 @@ the README, under [Engines](../README.md#engines).
 | `review` | your to-do: autonomous decisions, OWNER-BLOCKED items, waiting plan changes |
 | `approve --reapprove` | explicitly accept changes to an approved contract; `approve` alone lists drift |
 | `decide docs/OWNER_REVIEW.md` | apply your decisions through the planner, then continue |
+| `usage` | turns and API-price cost: project, last run, each role, each session (retired ones too) |
+| `schedule` | show or change the stop time and each role's model switch |
 | `report` | the owner-review report (also written at PROJECT COMPLETE) |
 | `pin --builder ID` / `pin --new-builder` | adopt or reset a session |
 
@@ -147,6 +151,10 @@ Optional settings in `bridge.toml`; each is in the template that `init` writes:
 - `[notify]`: a macOS notification (on by default) and/or your own `command`, when a run
   pauses, completes, or needs you. The command gets `AGENT_BRIDGE_EVENT`, `_TITLE`,
   `_MESSAGE`, `_PROJECT` and `_REPO`. For example, curl to ntfy.sh for your phone.
+  `quiet_after` (default `30m`) also tells you when a running turn has printed nothing for that
+  long; on opencode, a turn whose subagents are still calling tools does not count as quiet.
+- `[safety] model_mismatch = "pause"`: pause after a turn that another model than the configured
+  one served. The default, `warn`, only logs it.
 - `[budget] max_cost_usd`: a finite, positive amount at the engines' API prices. The bridge
   counts usage already reported by failed turns too. `status` and the report show the total.
 - `[budget] stop_at = "2026-12-02 04:00"`: pause the run at that local time (or give an
@@ -165,7 +173,8 @@ Optional settings in `bridge.toml`; each is in the template that `init` writes:
   ```
 
   The switch happens at that role's next turn (a turn in progress finishes first) in a fresh
-  session with a handoff note. A usage-limit sleep of that role ends at `at` rather than at the
+  session with a handoff note; a change of effort alone keeps the session. `check` and `run`
+  check the engine a role will switch to as well. A usage-limit sleep of that role ends at `at` rather than at the
   limit's reset. An opencode target needs `[opencode] port`.
 - `[opencode] accept`: `"*"` (the default) runs with any installed opencode version; set
   `"1.19"` to pin one.

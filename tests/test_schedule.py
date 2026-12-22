@@ -6,12 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge.backends.base import SessionLimit
+from agent_bridge.backends.base import Event, SessionLimit, Timeout, ToolCall
 from agent_bridge.backends.fake import FakeBackend, FakeStep
 from agent_bridge.backends.opencode import version_ok
 from agent_bridge.clock import FakeClock
-from agent_bridge.config import ConfigError, RoleConfig, load_config
+from agent_bridge.config import ConfigError, RoleConfig, load_config, rewrite_schedule
+from agent_bridge import runtime
 from agent_bridge.engine import State
+from agent_bridge.planner import ContractEngine
 from agent_bridge.statedir import StateDir
 
 from harness import BASE_TOML, make_engine, ok, review_log
@@ -150,3 +152,150 @@ def test_any_opencode_version_by_default(repo: Path) -> None:
     accept = load_config(repo / "bridge.toml").opencode.accept
     assert all(version_ok(v, accept) for v in ("1.18.30", "1.19.6", "2.0.1"))
     assert version_ok("1.19.6", "1.19") and not version_ok("1.18.30", "1.19")
+
+
+SUPERVISOR_SWITCH = "[supervisor.after]\nat = '2026-10-06 13:00:00+05:30'\nmodel = 'astra'\n"
+
+
+def maker(repo: Path, clock: FakeClock, made: list[FakeBackend], script: list):
+    def make_backend(rc: RoleConfig) -> FakeBackend:
+        made.append(FakeBackend(rc, repo=repo, project="demo", clock=clock, script=script))
+        return made[-1]
+
+    return make_backend
+
+
+def test_an_interrupted_turn_is_aborted_on_the_engine_that_ran_it(repo: Path, clock: FakeClock) -> None:
+    toml = "[builder]\nengine = 'opencode'\nmodel = 'openai/old'\n[opencode]\nport = 4150\n" + SWITCH.replace("model", "engine = 'claude-code'\nmodel")
+    made: list[FakeBackend] = []
+    eng = make_engine(repo, clock, builder=["done"], supervisor=[], toml=toml, make_backend=maker(repo, clock, made, ["done"]))
+    eng.kickoff("go")
+    eng.st.pending["in_flight"] = True
+    eng.st.sessions["builder"] = {"engine": "opencode", "id": "ses_old", "closed": False}
+    clock.advance(7200)
+    eng._recover_in_flight()
+    assert [(b.cfg.model, b.session_id, b.aborts) for b in made] == [("openai/old", "ses_old", 1)]
+    assert eng.backends["builder"].aborts == 0
+
+
+def test_verify_that_ends_after_the_switch_uses_the_new_supervisor(repo: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[FakeBackend] = []
+    eng = make_engine(
+        repo, clock, builder=["r1", "r2"], supervisor=[], toml="verify = 'true'\n" + SUPERVISOR_SWITCH,
+        make_backend=maker(repo, clock, made, [ok("next")]),
+    )
+    monkeypatch.setattr(eng, "_verify", lambda: clock.advance(3700))
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == 0
+    assert len(made) == 1 and len(made[0].sent) == 1
+
+
+def test_verify_that_ends_after_stop_at_sends_nothing(repo: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = make_engine(
+        repo, clock, builder=["r1"], supervisor=[], toml="verify = 'true'\n[budget]\nstop_at = '2026-10-06 13:00:00+05:30'\n",
+    )
+    monkeypatch.setattr(eng, "_verify", lambda: clock.advance(3700))
+    eng.kickoff("go")
+    assert eng.run() == 3
+    assert "stop_at reached" in state(repo).pause["detail"] and state(repo).pause["resume"] == "SUPERVISOR_TURN"
+
+
+def test_an_effort_only_switch_keeps_the_session(repo: Path, clock: FakeClock) -> None:
+    made: list[FakeBackend] = []
+    eng = make_engine(
+        repo, clock, builder=[FakeStep(text="r1", advance=3700, files={"a": "1"})], supervisor=[ok("next")],
+        toml=SWITCH.replace("astra", "claude-opus-5-5") + "variant = 'max'\n",
+        make_backend=maker(repo, clock, made, [FakeStep(text="r2", files={"b": "1"})]),
+    )
+    old = eng.backends["builder"]
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == 0
+    assert made[0].cfg.variant == "max" and made[0].session_id == old.session_id
+    assert "retired" not in made[0].sent[0]
+
+
+def test_a_switch_added_during_a_usage_limit_sleep_ends_it(repo: Path, clock: FakeClock) -> None:
+    limit = SessionLimit("limit", reset_at=clock.now() + timedelta(hours=10))
+    eng = make_engine(repo, clock, builder=[limit], supervisor=[], toml="[budget]\nmax_wall_time = '10m'\n")
+    eng.kickoff("go")
+    assert eng.run() == 3 and state(repo).pause["resume"] == "SLEEPING"
+    made: list[FakeBackend] = []
+    eng = make_engine(repo, clock, builder=[], supervisor=[ok("next")], toml=SWITCH, make_backend=maker(repo, clock, made, ["r1", "r2"]))
+    assert eng.run(exchanges=1) == 0
+    assert (clock.now().hour, clock.now().minute) == (13, 0) and len(made[0].sent) == 2
+
+
+def test_preflight_checks_the_switch_target(repo: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime, "version_warning", lambda *args: None)
+
+    class Missing(FakeBackend):
+        def version_check(self) -> str:
+            raise runtime.Unsupported("`opencode` not found")
+
+    eng = make_engine(repo, clock, builder=[], supervisor=[], toml=SWITCH, make_backend=lambda rc: Missing(rc, repo=repo, clock=clock, script=[]))
+    fatal, _ = runtime.preflight(eng, roles=("builder",))
+    assert len(fatal) == 1 and fatal[0].startswith("builder from ") and "not found" in fatal[0]
+
+
+@pytest.mark.parametrize("value", ["2030-01-02 04:00:00", "2030-01-02T04:00:00+05:30", "2030-01-02 04:00:00.5Z"])
+def test_an_unquoted_toml_time_can_be_rewritten(value: str) -> None:
+    text = rewrite_schedule(f"[budget]\nstop_at = {value}   # tonight\n", stop_at="2030-01-02 05:00")
+    assert text == '[budget]\nstop_at = "2030-01-02 05:00"   # tonight\n'
+
+
+def test_a_failed_builder_turn_is_still_audited(repo: Path, clock: FakeClock) -> None:
+    outside = str(Path.home() / "elsewhere/x.txt")
+    calls = [ToolCall.from_input("Write", outside, {"file_path": outside}), ToolCall.from_input("Bash", "", {"command": "git reset --hard && rm -rf /tmp/x"})]
+    eng = make_engine(repo, clock, builder=[FakeStep(error=Timeout("too slow"), tool_calls=calls)], supervisor=[])
+    eng.kickoff("go")
+    assert eng.run() == 3
+    assert state(repo).pause["reason"] == "outside the repo" and state(repo).pause["resume"] == "BUILDER_TURN"
+    assert "DANGER COMMAND" in review_log(repo)
+
+
+@pytest.mark.parametrize("mode,code", [("warn", 0), ("pause", 3)])
+def test_model_mismatch_can_pause_the_run(repo: Path, clock: FakeClock, mode: str, code: int) -> None:
+    eng = make_engine(
+        repo, clock, builder=[FakeStep(text="r1", served_model="other"), "r2"], supervisor=[ok("next")], toml=f"[safety]\nmodel_mismatch = '{mode}'\n",
+    )
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == code
+    assert "MODEL MISMATCH" in review_log(repo)
+    if mode == "pause":
+        assert state(repo).pause["reason"] == "model mismatch" and state(repo).pause["resume"] == "SUPERVISOR_TURN"
+
+
+def test_a_quiet_turn_alerts_the_owner(repo: Path, clock: FakeClock) -> None:
+    got: list[str] = []
+    quiet = Event("status", "no output for 30 minutes; still running", data={"quiet_s": 1800})
+    eng = make_engine(repo, clock, builder=[FakeStep(text="r1", events=[quiet]), "r2"], supervisor=[ok("next")], notifier=lambda k, t, m: got.append(k))
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == 0
+    assert got == ["quiet"] and "TURN QUIET (builder)" in review_log(repo)
+
+
+def test_usage_is_kept_per_session_and_run(repo: Path, clock: FakeClock) -> None:
+    eng = make_engine(repo, clock, builder=[FakeStep(text="r1", cost_usd=1.5), "r2"], supervisor=[FakeStep(text=ok("next"), cost_usd=0.25)])
+    eng.kickoff("go")
+    assert eng.run(exchanges=1) == 0
+    usage = state(repo).usage
+    assert usage["sessions"]["fake-builder-1"]["turns"] == 2 and usage["sessions"]["fake-builder-1"]["cost_usd"] == 1.5
+    assert usage["run"]["turns"] == usage["turns"] == 3 and usage["run"]["cost_usd"] == usage["cost_usd"] == 1.75
+
+
+def test_a_replacement_planner_session_gets_the_interview(repo: Path, clock: FakeClock) -> None:
+    ask = "QUESTIONS:\n1. Which store?\n   Recommendation: sqlite"
+    made: list[FakeBackend] = []
+    eng = make_engine(
+        repo, clock, builder=[], supervisor=[], planner=[ask], engine_cls=ContractEngine,
+        toml="[planner.after]\nat = '2026-10-06 13:00:00+05:30'\nmodel = 'astra'\n",
+        make_backend=maker(repo, clock, made, [ask, "nonsense", "nonsense", "nonsense"]),
+    )
+    eng.plan_new("A habit tracker", auto_approve=False)
+    assert eng.run() == 3 and eng.st.phase == "INTERVIEW"
+    clock.advance(7200)
+    eng.plan_answer("Use sqlite")
+    eng.run()
+    first = made[0].sent[0]
+    assert "A habit tracker" in first and "Which store?" in first and first.count("Use sqlite") == 1
+    assert "A habit tracker" not in "".join(made[0].sent[1:])

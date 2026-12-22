@@ -17,7 +17,7 @@ from agent_bridge.backends.base import Backend, BackendError, Unsupported
 from agent_bridge.backends.claude_code import ClaudeCodeBackend
 from agent_bridge.backends.opencode import OpencodeBackend, version_warning
 from agent_bridge.clock import RealClock, iso
-from agent_bridge.config import CONFIG_NAME, ROLES, Config, RoleConfig, load_config
+from agent_bridge.config import CONFIG_NAME, ROLES, Config, RoleConfig, format_moment, load_config
 from agent_bridge.engine import State, new_pending
 from agent_bridge.journal import Journal, read_events
 from agent_bridge.live import foreground_printer
@@ -210,8 +210,12 @@ def preflight(engine: ContractEngine, roles: tuple[str, ...] = ROLES) -> tuple[l
             registry.claim_opencode_port(engine.cfg.project.repo, [engine.cfg.opencode.port], lambda _: True)
         except (OSError, ValueError) as e:
             return [f"opencode port {engine.cfg.opencode.port}: {e}"], warnings
+    checks = [(role, engine.backends[role]) for role in roles]
     for role in roles:
-        backend = engine.backends[role]
+        switch = engine.cfg.switches.get(role)
+        if switch and engine.make_backend and engine.backends[role].cfg != switch.role:
+            checks.append((f"{role} from {format_moment(switch.at)}", engine.make_backend(switch.role)))
+    for role, backend in checks:
         try:
             backend.version_check()
             health = backend.health_check()

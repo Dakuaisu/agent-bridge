@@ -64,7 +64,7 @@ DEFAULT_DANGER = [
     (re.compile(r"\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)[a-zA-Z]*\s+(?:/|~|\$HOME)"), "rm -rf on an absolute or home path"),
     (re.compile(r"(?i)\bdrop\s+(?:table|database|schema)\b"), "DROP TABLE / DATABASE"),
     (re.compile(r"(?i)co-authored-by"), "Co-Authored-By in a command"),
-    (re.compile(r"\bagent-bridge\s+(?:approve|decide|engines|init|new|pin|say|stop)\b"), "an owner command"),
+    (re.compile(r"\bagent-bridge\s+(?:approve|decide|engines|init|new|pin|say|schedule|stop)\b"), "an owner command"),
 ]
 OUTSIDE_PATH = re.compile(r"(?<![\w.~-])(/[^\s'\";|&()<>`]+)")
 # Only for a command the audit lexer cannot parse.
@@ -211,6 +211,8 @@ class Engine:
         self._run_cost = 0.0
         for backend in backends.values():
             backend.on_process = self._track_agent
+            backend.quiet_after = float(cfg.notify.quiet_after)
+        self._mismatch: str | None = None
         self.st = State.load(sd.state)
         self.enforcement = {role: b.capabilities().read_only for role, b in backends.items()}
         self._replies_this_run = 0
@@ -281,15 +283,18 @@ class Engine:
         registry = read_json(self.sd.sessions, default=[]) or []
         return next((e.get("model") for e in reversed(registry) if e.get("id") == session_id), None)
 
-    def _pending_switch(self, role: str) -> datetime | None:
-        """When [<role>.after] takes over, if the role is not on it yet."""
+    def _limit_ends_early(self, role: str, limited: str) -> datetime | None:
+        """When the role stops using the engine and model `limited`, whose usage limit it is waiting out."""
+        if self.backends[role].cfg.describe() != limited:
+            return self.now()
         after = self.cfg.switches.get(role)
-        if after is None or self.make_backend is None or role not in self.backends or self.backends[role].cfg == after.role:
+        if after is None or self.make_backend is None or after.role.describe() == limited:
             return None
-        return after.at
+        return max(after.at, self.now())
 
     def _apply_switch(self, role: str) -> None:
-        """From [<role>.after].at on, the role runs on its settings, in a fresh session with a handoff note."""
+        """From [<role>.after].at on, the role runs on its settings. Another engine or model starts a fresh session with a
+        handoff note; a change of effort alone keeps the session."""
         after = self.cfg.switches.get(role)
         if after is None or role not in self.backends or self.now() < after.at:
             return
@@ -299,7 +304,10 @@ class Engine:
                 return
             backend = self.make_backend(after.role)
             backend.on_process = self._track_agent
+            backend.quiet_after = previous.quiet_after
             backend.start_session(self._title(role))
+            if previous.session_id and previous.cfg.describe() == after.role.describe():
+                backend.resume(previous.session_id)
             self.backends[role] = backend
             self.enforcement[role] = backend.capabilities().read_only
             self.j.review(f"{role.upper()} SWITCHED", f"{previous.describe()} -> {backend.describe()} ([{role}.after] at {after.at:%Y-%m-%d %H:%M})")
@@ -308,8 +316,8 @@ class Engine:
         info = self.st.sessions.get(role) or {}
         if info.get("id") and not info.get("closed"):
             model = self._session_model(info["id"])
-            if model is not None and model != backend.cfg.engine_model():
-                self.st.rotate[role] = f"switched from {model} to {backend.cfg.engine_model()} ([{role}.after])"
+            if info.get("engine") not in (None, backend.engine) or model not in (None, backend.cfg.engine_model()):
+                self.st.rotate[role] = f"switched from {model or info.get('engine')} to {backend.cfg.engine_model()} ([{role}.after])"
                 self.save()
 
     # ------------------------------------------------------------------ owner input
@@ -406,6 +414,7 @@ class Engine:
         self._replies_this_run = 0
         self._run_started = self.clock.monotonic()
         self._run_cost = 0.0
+        self.st.usage["run"] = {"started": iso(self.now())}
         if self.st.phase == "PAUSED":
             self._resume_from_pause()
         if self.sd.stop_requested():
@@ -414,10 +423,10 @@ class Engine:
             self._end_leftover_agent()
         except PidProbeError as e:
             return self.pause("leftover agent", f"{e}. The old turn was not resent; check the process before resuming.")
-        for role in self.cfg.switches:
-            self._apply_switch(role)
         self._verify_sessions()
         self._recover_in_flight()
+        for role in self.cfg.switches:
+            self._apply_switch(role)
         self.j.event("run_start", phase=self.st.phase, exchange=self.st.exchange, limit=exchanges)
         try:
             while True:
@@ -427,6 +436,9 @@ class Engine:
                 cap = self._budget_cap()
                 if cap:
                     return self.pause("budget", cap)
+                if self._mismatch:
+                    detail, self._mismatch = self._mismatch, None
+                    return self.pause("model mismatch", detail)
                 code = self.step()
                 if code is not None:
                     return code
@@ -541,16 +553,30 @@ class Engine:
                 self.j.review(f"SESSION FROM ANOTHER FOLDER ({role})", f"session {sid} belongs to {directory}, not {repo}; a fresh session starts instead")
                 self.retire_session(role, f"its stored session belonged to {directory}")
 
+    def _abort_in_flight(self, role: str) -> None:
+        """End an interrupted turn on the engine that ran it: after a switch or an engine change, not the current one."""
+        info = self.st.sessions.get(role) or {}
+        old = info.get("engine")
+        if info.get("id") and not info.get("closed") and old not in (None, self.backends[role].engine) and self.make_backend:
+            switch = self.cfg.switches.get(role)
+            candidates = [self.cfg.role(role), *([switch.role] if switch else [])]
+            if source := next((c for c in candidates if c.engine == old), None):
+                backend = self.make_backend(source)
+                backend.resume(info["id"])
+                backend.abort()
+                return
+        self.backends[role].abort()
+
     def _recover_in_flight(self) -> None:
         st = self.st
         if st.phase == "BUILDER_TURN" and st.pending and st.pending.get("in_flight"):
-            self.backends["builder"].abort()
+            self._abort_in_flight("builder")
             set_note(st.pending, "restart", prompts.RESTART_NOTE)
             st.pending["in_flight"] = False
             self.save()
             self.j.event("recovered", role="builder", reason="the bridge stopped during a builder turn")
         if st.phase == "SUPERVISOR_TURN" and st.review and st.review.get("in_flight"):
-            self.backends["supervisor"].abort()
+            self._abort_in_flight("supervisor")
             st.review["in_flight"] = False
             self.save()
             self.j.event("recovered", role="supervisor", reason="the bridge stopped during a supervisor turn")
@@ -570,7 +596,7 @@ class Engine:
         if b.max_exchanges is not None and self._replies_this_run >= b.max_exchanges and self.st.phase == "SUPERVISOR_TURN":
             return f"max_exchanges reached: {self._replies_this_run} exchanges in this run"
         if b.stop_at is not None and self.now() >= b.stop_at:
-            return f"stop_at reached: {b.stop_at:%Y-%m-%d %H:%M}. Move or remove [budget] stop_at in bridge.toml to continue"
+            return f"stop_at reached: {b.stop_at:%Y-%m-%d %H:%M}. Move or clear it with `agent-bridge schedule --stop-at` (UI: t) to continue"
         if b.max_wall_time is not None and self.clock.monotonic() - self._run_started >= b.max_wall_time:
             return f"max_wall_time reached: {format_duration(b.max_wall_time)} since this run started"
         if b.max_cost_usd is not None and self._run_cost >= b.max_cost_usd:
@@ -631,11 +657,33 @@ class Engine:
                 self._check_audit_files(audit_before)
         except BackendError as e:
             p["in_flight"] = False
+            outside = self._audit_failed_builder(e, before)
             self.save()
-            return self._turn_failed("builder", e)
+            code = self._turn_failed("builder", e)
+            if outside and self.st.phase != "PAUSED":
+                return self._pause_outside(outside)
+            return code
         after = self.repo.snapshot()
         self._delivered(blocks)
         return self._after_builder(reply, before, after, started)
+
+    def _audit_failed_builder(self, e: BackendError, before: Snapshot) -> list[str]:
+        """A turn that ended in an error may still have written, committed or run commands."""
+        after = self.repo.snapshot()
+        partial = Reply(text="", session_id=self.backends["builder"].session_id or "", tool_calls=e.tool_calls)
+        self._audit_builder(partial, before, after)
+        for note in self.after_builder_audit(before, after):
+            if note not in self.st.supervisor_notes:
+                self.st.supervisor_notes.append(note)
+        return self._outside_repo(partial)
+
+    def _pause_outside(self, outside: list[str], *, resume: str | None = None) -> int:
+        return self.pause(
+            "outside the repo",
+            f"the builder changed files outside {self.cfg.project.repo} at exchange {self.st.exchange}: {'; '.join(outside)}. "
+            "Check those places (another repository may have changed), then `agent-bridge run` to continue.",
+            resume=resume,
+        )
 
     def _delivered(self, blocks: list[Block]) -> None:
         """Mark owner messages delivered, and keep what else the builder was told for the supervisor."""
@@ -699,12 +747,7 @@ class Engine:
             wait=st.review["wait"],
         )
         if outside:
-            return self.pause(
-                "outside the repo",
-                f"the builder changed files outside {cfg.project.repo} at exchange {st.exchange}: {'; '.join(outside)}. "
-                "Check those places (another repository may have changed), then `agent-bridge run` to continue.",
-                resume="SUPERVISOR_TURN",
-            )
+            return self._pause_outside(outside, resume="SUPERVISOR_TURN")
         unchanged = st.counters["unchanged"]
         if unchanged >= IDLE_SLEEP_AFTER and not signals.wait:
             seconds = min(IDLE_SLEEP_START * 2 ** (unchanged - IDLE_SLEEP_AFTER), IDLE_SLEEP_MAX)
@@ -901,6 +944,11 @@ class Engine:
                 f"MODEL MISMATCH: {role} was served by {', '.join(wrong)}, not {expected}",
                 f"session {reply.session_id}, exchange {self.st.exchange}",
             )
+            if self.cfg.safety.model_mismatch == "pause":
+                self._mismatch = (
+                    f"{role} was served by {', '.join(wrong)}, not {expected}, at exchange {self.st.exchange}. That turn's work is kept. "
+                    "Check the engine's model settings, then `agent-bridge run` to continue"
+                )
 
     # ------------------------------------------------------------------ supervisor
 
@@ -984,8 +1032,6 @@ class Engine:
 
     def _supervisor_turn(self) -> int | None:
         st = self.st
-        self._apply_switch("supervisor")
-        backend = self.backends["supervisor"]
         review = st.review or {}
         if raw := review.get("confirmation"):
             if self.confirm is None:
@@ -1000,6 +1046,10 @@ class Engine:
             # Here, not after the builder's turn: the report is saved by now, so an interrupt reruns the check, not the turn.
             review["verify"] = self._verify()
             self.save()
+            if cap := self._budget_cap():
+                return self.pause("budget", cap)
+        self._apply_switch("supervisor")
+        backend = self.backends["supervisor"]
         rotate_reason = st.rotate.pop("supervisor", None)
         if rotate_reason:
             self.retire_session("supervisor", rotate_reason)
@@ -1043,6 +1093,7 @@ class Engine:
             try:
                 reply = self._send("supervisor", message)
             except BackendError as e:
+                self._tripwire("supervisor", Reply(text="", session_id="", tool_calls=e.tool_calls), before, self.repo.snapshot())
                 return self._turn_failed("supervisor", e)
             after = self.repo.snapshot()
             self._last_supervisor_context = reply.context_tokens
@@ -1299,9 +1350,9 @@ class Engine:
         self.j.console(f"[{self.now():%H:%M:%S}] wait over: {outcome}")
         return None
 
-    def _sleep_until(self, until: datetime, reason: str, *, resume: str) -> int | None:
+    def _sleep_until(self, until: datetime, reason: str, *, resume: str, limited: dict[str, str] | None = None) -> int | None:
         st = self.st
-        st.sleep = {"until": iso(until), "reason": reason, "resume": resume}
+        st.sleep = {"until": iso(until), "reason": reason, "resume": resume, **({"limited": limited} if limited else {})}
         st.phase = "SLEEPING"
         self.save()
         self.j.event("sleep_start", until=iso(until), reason=reason, resume=resume)
@@ -1311,6 +1362,9 @@ class Engine:
     def _sleeping(self) -> int | None:
         st = self.st
         until = datetime.fromisoformat(st.sleep["until"])
+        limited = st.sleep.get("limited")
+        if limited and limited["role"] in self.backends and (early := self._limit_ends_early(limited["role"], limited["model"])):
+            until = min(until, early)
         while True:
             if self.sd.stop_requested():
                 return None
@@ -1339,6 +1393,10 @@ class Engine:
 
         def on_event(ev: Event) -> None:
             self.j.event("agent", role=role, type=ev.kind, text=ev.text[:2000], tool=ev.tool)
+            if quiet := ev.data.get("quiet_s"):
+                detail = f"no output for {format_duration(quiet // 60 * 60)}; the turn is still running and ends at its {format_duration(backend.cfg.timeout)} timeout. `agent-bridge stop --now` ends it sooner"
+                self.j.review(f"TURN QUIET ({role}) at exchange {self.st.exchange}", detail)
+                self.notify("quiet", f"{role} has gone quiet", detail)
 
         try:
             reply = backend.send(
@@ -1390,6 +1448,13 @@ class Engine:
             per["cost_usd"] = round(per.get("cost_usd", 0.0) + cost_usd, 6)
         for key, value in usage.items():
             per[key] = per.get(key, 0) + int(value)
+        backend = self.backends[role]
+        session = u.setdefault("sessions", {}).setdefault(backend.session_id or "?", {"role": role, "started": iso(self.now())})
+        session["model"] = backend.cfg.describe()
+        for scope in (session, u.setdefault("run", {})):
+            scope["turns"] = scope.get("turns", 0) + 1
+            if cost_usd is not None:
+                scope["cost_usd"] = round(scope.get("cost_usd", 0.0) + cost_usd, 6)
 
     def _prune_turn_files(self, keep: int = 400) -> None:
         files = sorted(self.sd.turns.glob("*"), key=lambda p: p.stat().st_mtime)
@@ -1447,8 +1512,9 @@ class Engine:
                 reset = self.now() + timedelta(seconds=min(LIMIT_UNKNOWN_START * 2 ** (n - 1), LIMIT_UNKNOWN_MAX))
             if reset is not None:
                 until = max(reset, self.now()) + timedelta(seconds=RESET_MARGIN)
-                if (switch := self._pending_switch(role)) is not None and switch < until:
-                    until = max(switch, self.now())
+                limited = {"role": role, "model": self.backends[role].cfg.describe()}
+                if early := self._limit_ends_early(role, limited["model"]):
+                    until = min(until, early)
                 slept = st.counters.get("limit_sleep_s", 0) + (until - self.now()).total_seconds()
                 if slept > LIMIT_SLEEP_CAP:
                     return self.pause("limits", f"{role}: usage limits kept the run asleep for more than 48 hours; last: {e}")
@@ -1456,7 +1522,7 @@ class Engine:
                 if pending is not None:
                     set_note(pending, "limit", prompts.limit_note(f"{self.now():%H:%M}", str(e)[:200]))
                 self.j.review(f"USAGE LIMIT ({role}) at exchange {st.exchange}", f"{e}\nsleeping until {until:%Y-%m-%d %H:%M}")
-                return self._sleep_until(until, f"{role}: usage limit until {reset:%Y-%m-%d %H:%M}", resume=st.phase)
+                return self._sleep_until(until, f"{role}: usage limit until {reset:%Y-%m-%d %H:%M}", resume=st.phase, limited=limited)
             self._bump(f"errors_{role}")
             return self._backoff(role, f"rate limited: {e}")
         if isinstance(e, Timeout):

@@ -73,6 +73,13 @@ def parse_local_datetime(value: object) -> datetime:
     return moment.astimezone() if moment.tzinfo is None else moment
 
 
+def format_moment(moment: datetime) -> str:
+    """The shortest text parse_local_datetime reads back as the same instant; an offset only where local time differs."""
+    if moment.microsecond or moment.utcoffset() != moment.astimezone().utcoffset():
+        return moment.isoformat()
+    return f"{moment:%Y-%m-%d %H:%M}" + (f":{moment:%S}" if moment.second else "")
+
+
 def format_duration(seconds: int) -> str:
     if seconds % 86400 == 0 and seconds:
         return f"{seconds // 86400}d"
@@ -95,6 +102,9 @@ class RoleConfig:
     def read_only(self) -> bool:
         # A role property, not a setting: a writable planner or supervisor breaks the audit model.
         return self.role != "builder"
+
+    def describe(self) -> str:
+        return f"{self.engine} {self.engine_model()}"
 
     def engine_model(self) -> str:
         if self.engine == "opencode":
@@ -160,12 +170,14 @@ class SafetyConfig:
     caffeinate: bool = True
     sandbox: str = "auto"
     sandbox_writable: tuple[str, ...] = ()
+    model_mismatch: str = "warn"
 
 
 @dataclass(frozen=True)
 class NotifyConfig:
     desktop: bool = True
     command: str | None = None
+    quiet_after: int = 1800
 
 
 @dataclass(frozen=True)
@@ -461,11 +473,12 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
         caffeinate=st.get("caffeinate", bool, True),
         sandbox=st.get("sandbox", str, "auto", choices=("auto", "on", "off")),
         sandbox_writable=tuple(writable),
+        model_mismatch=st.get("model_mismatch", str, "warn", choices=("warn", "pause")),
     )
     st.finish()
 
     nt = _Table(top.get("notify", dict, {}), "notify", problems)
-    notify = NotifyConfig(desktop=nt.get("desktop", bool, True), command=nt.get("command", str, None) or None)
+    notify = NotifyConfig(desktop=nt.get("desktop", bool, True), command=nt.get("command", str, None) or None, quiet_after=nt.duration("quiet_after", 1800, positive=True))
     nt.finish()
 
     top.finish()
@@ -595,9 +608,12 @@ _TABLE = re.compile(r"^\s*\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(#.*)?$")
 _ANY_TABLE = re.compile(r"^\s*\[")
 
 
+_TOML_DATETIME = r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[Zz]|[+-]\d\d:\d\d)?"
+
+
 def _key_line(key: str, commented: bool) -> re.Pattern[str]:
     lead = r"(\s*)#\s*" if commented else r"(\s*)"
-    return re.compile(lead + rf"({re.escape(key)})(\s*=\s*)(\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s#]+)(.*)$")
+    return re.compile(lead + rf"({re.escape(key)})(\s*=\s*)(\"(?:[^\"\\]|\\.)*\"|'[^']*'|{_TOML_DATETIME}|[^\s#]+)(.*)$")
 
 
 def _section(lines: list[str], table: str) -> tuple[int, int] | None:

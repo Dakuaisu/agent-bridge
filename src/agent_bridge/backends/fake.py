@@ -138,6 +138,7 @@ class FakeBackend(Backend):
         if raw_path is not None:
             atomic_write(repo, raw_path, json.dumps({"fake": True, "text": step.text}) + "\n")
         if step.error is not None:
+            step.error.tool_calls = list(step.tool_calls)
             raise step.error
         if cancel.is_set():
             raise Cancelled("stop --now during the turn")

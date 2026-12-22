@@ -269,6 +269,29 @@ class ClaudeCodeBackend(Backend):
             parser.feed(line)
 
         try:
+            return self._run_turn(cmd, message, parser, on_line, started, timeout=timeout, on_event=on_event, cancel=cancel, raw_path=raw_path, fresh=fresh)
+        except BackendError as e:
+            e.tool_calls = e.tool_calls or parser.tools
+            raise
+        finally:
+            if raw:
+                raw.close()
+
+    def _run_turn(
+        self,
+        cmd: list[str],
+        message: str,
+        parser: _StreamParser,
+        on_line: Callable[[str], None],
+        started: float,
+        *,
+        timeout: float,
+        on_event: Callable[[Event], None],
+        cancel: CancelToken,
+        raw_path: Path | None,
+        fresh: bool,
+    ) -> Reply:
+        try:
             result = run_streaming(
                 cmd,
                 cwd=str(self.cwd),
@@ -277,13 +300,12 @@ class ClaudeCodeBackend(Backend):
                 timeout=timeout,
                 cancel=cancel,
                 on_line=on_line,
-                on_stall=lambda s: on_event(Event("status", f"no output for {int(s // 60)} minutes; still running")),
+                stall_after=self.quiet_after,
+                on_stall=lambda s: self._quiet(on_event, s),
                 on_start=self._process_started,
             )
         finally:
             self._process_ended()
-            if raw:
-                raw.close()
         if result.cancelled:
             raise Cancelled("stop --now: the claude process was ended")
         if result.timed_out:

@@ -109,7 +109,7 @@ def run_streaming(
     monitor: Callable[[], None] | None = None,
     monitor_every: float = 15.0,
     stall_after: float = 1800.0,
-    on_stall: Callable[[float], None] | None = None,
+    on_stall: Callable[[float], bool | None] | None = None,
     poll: float = 0.25,
     on_start: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> StreamResult:
@@ -203,8 +203,10 @@ def run_streaming(
                 last_monitor = now
                 monitor()
             if on_stall is not None and not result.stalled_warned and now - last_output > stall_after:
-                result.stalled_warned = True
-                on_stall(now - last_output)
+                if on_stall(now - last_output):
+                    last_output = now  # quiet, but known to be working: ask again after another stall_after
+                else:
+                    result.stalled_warned = True
         for name, data in buffers.items():
             if data:
                 emit(bytes(data), name)

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge import contract, owner, prompts
-from agent_bridge.backends.base import BackendError, select_text
+from agent_bridge.backends.base import BackendError, Reply, select_text
 from agent_bridge.clock import iso
 from agent_bridge.config import ROLES, Config, ConfigError, config_from_dict, load_config
 from agent_bridge.engine import EXIT_OK, EXIT_PAUSED, EXIT_UNSUPPORTED, Engine, new_pending
@@ -174,7 +174,7 @@ class ContractEngine(Engine):
         if backend.session_id is None:
             role = prompts.planner_role(self.cfg, self.enforcement["planner"], self.writable())
             backend.system_prompt = role
-            blocks = [Block("bridge", role), *blocks]
+            blocks = [Block("bridge", role), *self._interview_so_far(), *blocks]
         message = render(blocks)
         self.j.transcript(f"PLANNER | to planner ({backend.describe()}): {heading}", message)
         self.j.event("message", recipient="planner", heading=heading, blocks=[{"origin": b.origin, "note": b.note} for b in blocks])
@@ -182,6 +182,7 @@ class ContractEngine(Engine):
         try:
             reply = self._send("planner", message)
         except BackendError as e:
+            self._tripwire("planner", Reply(text="", session_id="", tool_calls=e.tool_calls), before, self.repo.snapshot())
             return self._turn_failed("planner", e)
         after = self.repo.snapshot()
         self._tripwire("planner", reply, before, after)
@@ -194,6 +195,23 @@ class ContractEngine(Engine):
         out = parse_planner(select_text(reply, ("QUESTIONS:", "PLAN:", "CHANGE:", "NO CHANGE:")))
         self.j.event("planner_output", form=out.kind, errors=out.errors)
         return out
+
+    def _interview_so_far(self) -> list[Block]:
+        """For a planner session that replaces another one mid-interview: what only the old session was told."""
+        pl = self.st.planning or {}
+        if self.st.phase != "PLANNING" or not (pl.get("batches") or pl.get("fix")):
+            return []
+        blocks = [
+            Block("bridge", "This is a fresh planner session that continues an interview another session started. Nothing from it is in your context; the idea and the interview so far follow."),
+            Block("owner", pl["idea"], note="(verbatim; the project idea)"),
+        ]
+        answers = pl.get("answers", [])
+        for n in range(1, pl.get("batches", 0) + 1):
+            if questions := _read(self.sd.plan / f"questions-{n}.md").strip():
+                blocks.append(Block("bridge", f"The planner's questions, round {n}:\n{questions}"))
+            if n <= len(answers) and (n < len(answers) or pl.get("fix")):
+                blocks.append(Block("owner", answers[n - 1], note=f"(verbatim; the owner's answers to round {n})"))
+        return blocks
 
     def _tracked_files(self) -> int:
         return len([line for line in self.repo.out("ls-files").splitlines() if line])

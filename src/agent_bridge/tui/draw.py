@@ -154,7 +154,7 @@ def header(cv: Canvas, snap: Snapshot | None, view: View, title: str | None = No
             right.append((f"  ${cost:.2f}", T.FAINT))
         stop = snap.cfg.budget.stop_at if snap.cfg else None
         if stop:
-            right.append((f"  stops {stop:%m-%d %H:%M}", T.WARN))
+            right.append((f"  stops {stop.astimezone():%m-%d %H:%M}", T.WARN))
     right.append((f"  {datetime.now():%H:%M:%S} ", T.FAINT))
     rw = sum(width(p[0]) for p in right)
     limit = cv.w - rw - 2
@@ -224,6 +224,9 @@ def gauge(cv: Canvas, y: int, x: int, w: int, value: int | None, limit: int) -> 
     cv.put(y, x, label, T.DIM)
 
 
+QUIET_SHOWN = 300
+
+
 def pod(cv: Canvas, y: int, x: int, h: int, w: int, rv: RoleView, view: View) -> None:
     role = rv.role
     colour = T.ROLE[role]
@@ -240,8 +243,6 @@ def pod(cv: Canvas, y: int, x: int, h: int, w: int, rv: RoleView, view: View) ->
     model = [(ENGINE_LABEL.get(rv.engine, rv.engine), T.DIM), ("  ", T.DIM), (short_model(rv.model), T.BRIGHT.b())]
     if rv.variant:
         model.append((f"  {rv.variant}", Style(colour)))
-    if rv.switch:
-        model.append((f"  {rv.switch}", T.WARN))
     rows.append(model)
     rows.append([_read_only_part(rv)])
     if rv.active:
@@ -252,7 +253,16 @@ def pod(cv: Canvas, y: int, x: int, h: int, w: int, rv: RoleView, view: View) ->
         rows.append([("○ standby", T.FAINT)])
         rows.append([(f"session {rv.session[:8]}" if rv.session else "no session yet", T.FAINT)])
     inner = h - 2
-    if inner <= 3:
+    compact = inner <= 3
+    if rv.active:
+        quiet = (datetime.now().astimezone() - rv.quiet_since).total_seconds() if rv.quiet_since else 0
+        if compact and rv.switch:
+            del rows[2][1]
+        if quiet >= QUIET_SHOWN and not (compact and rv.switch):
+            rows[2].append((f"  quiet {clock(quiet)}", T.WARN))
+    if rv.switch:
+        rows[2] = [(rv.switch, T.WARN)] if compact and not rv.active else [*rows[2], (f"  {rv.switch}", T.WARN)]
+    if compact:
         rows = [rows[0], rows[2]]
     for i, row in enumerate(rows[: max(0, inner - 1)]):
         parts(cv, y + 1 + i, ix, row, ix + iw)
@@ -385,6 +395,7 @@ def owner_rows(snap: Snapshot) -> list[list[Part]]:
     action = planning_action(snap)
     if action:
         rows.append([("? ", T.WARN.b()), (action.summary, T.WARN)])
+    rows += [[("✗ ", T.ERR.b()), (f"could not read the {what}", T.ERR)] for what in snap.unread]
     if waiting:
         rows.append([("Δ ", T.WARN.b()), (f"{len(waiting)} plan change{'s' * (len(waiting) != 1)} waiting ", T.WARN), (" ".join(c.get("id", "") for c in waiting), T.DIM)])
     if asked:
@@ -486,7 +497,7 @@ def dashboard(cv: Canvas, snap: Snapshot, view: View, focused: str = "stream") -
             if not rv:
                 continue
             mark = T.spinner(view.t) if rv.active else T.GLYPH[role]
-            x = parts(cv, y, x, [(mark + " ", Style(T.ROLE[role], bold=True)), (short_model(rv.model) + "   ", T.DIM if not rv.active else T.BRIGHT)])
+            x = parts(cv, y, x, [(mark + " ", Style(T.ROLE[role], bold=True)), (short_model(rv.model) + " ", T.DIM if not rv.active else T.BRIGHT), (" ".join(rv.switch.split()[:2]) + "  ", T.WARN)])
         y += 1
     text, tone = next_step(snap, view.starting)
     cv.fill(y, 0, 1, W, Style(T.DEFAULT, T.CANVAS_BG))

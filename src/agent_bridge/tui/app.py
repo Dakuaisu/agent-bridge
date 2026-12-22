@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge import contract, registry
-from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, load_config
+from agent_bridge.config import CLAUDE_EFFORTS, CONFIG_NAME, ENGINES, ROLES, format_moment, load_config
 from agent_bridge.engine import State
 from agent_bridge.planner import planning_phase
 from agent_bridge.statedir import control_dir
@@ -49,7 +49,7 @@ from agent_bridge.tui.modals import (
     Viewer,
     todo_detail,
 )
-from agent_bridge.tui.model import PLANNER_PHASES, ProjectRow, ProjectWatcher, awaiting_answers, summarize
+from agent_bridge.tui.model import PLANNER_PHASES, ProjectRow, ProjectWatcher, awaiting_answers, stop_passed, summarize
 from agent_bridge.tui.text import one_line, tilde
 from agent_bridge.tui.theme import INHERIT, Style, nearest_basic
 from agent_bridge.tui.widgets import ListState, keyname
@@ -85,6 +85,7 @@ DASHBOARD
   l      logs: transcript, alerts, console, events
   e      change engines, models and effort (Claude Code, opencode) per role
   t      schedule: a time to stop, and times the builder, supervisor or planner switch model
+  u      usage: turns and API-price cost per role and session
   ↑ ↓ PgUp PgDn   scroll the stream; End follows it live again
   w      wrap long stream lines
   :      every command (also ctrl-p)
@@ -318,6 +319,8 @@ class App:
             ("^A", "projects", True),
             ("?", "help", True),
             ("q", "quit", True),
+            ("t", "schedule", True),
+            ("u", "usage", True),
         ]
         return items
 
@@ -370,6 +373,7 @@ class App:
             "c": self.act_check,
             "e": self.act_engines,
             "t": self.act_schedule,
+            "u": self.act_usage,
             "n": self.act_new,
             "q": self.act_quit,
         }
@@ -464,6 +468,8 @@ class App:
             return "the plan waits for your approval: press a"
         if st.contract is None and planning_phase(st) not in PLANNER_PHASES:
             return "there is no approved contract yet: a adopts one"
+        if stop_passed(s):
+            return "the stop time has passed: press t to move or clear it"
         return None
 
     def why_stop(self) -> str | None:
@@ -993,18 +999,37 @@ class App:
             )
         )
 
+    def act_usage(self) -> None:
+        if not self.guard(self.why_config):
+            return
+
+        def text() -> str:
+            from agent_bridge.cli import open_sessions
+            from agent_bridge.report import usage_lines
+
+            st = self.snap.state
+            return "\n".join(usage_lines(st.usage, open_sessions=open_sessions(st)))
+
+        self.push(Viewer([Tab("Usage", text, kind="log")], title="USAGE", wrap_on=False, index=0))
+
     def act_schedule(self) -> None:
+        if self.snap.holder and self.snap.cfg:
+            from agent_bridge.cli import schedule_lines
+
+            shown = "\n".join([*schedule_lines(self.snap.cfg), "", "Read-only while the bridge runs: a run reads bridge.toml only when it starts.", "Stop it (s) to change the schedule, then run it again."])
+            self.push(Viewer([Tab("Schedule", lambda: shown, kind="log")], title="SCHEDULE"))
+            return
         if not self.guard(self.why_engines):
             return
         cfg = self.snap.cfg
         assert cfg is not None
-        current_stop = f"{cfg.budget.stop_at:%Y-%m-%d %H:%M}" if cfg.budget.stop_at else ""
+        current_stop = format_moment(cfg.budget.stop_at) if cfg.budget.stop_at else ""
         stop = LineField("Stop at", current_stop, placeholder="04:00 (the next one), 2026-12-02 04:00, or empty: no stop")
         sections: dict[str, tuple[ToggleField, LineField, LineField, ChoiceField, tuple[str, str, str]]] = {}
         fields: list[Any] = [stop]
         for role in ("builder", "supervisor", "planner"):
             sw = cfg.switches.get(role)
-            current = (f"{sw.at:%Y-%m-%d %H:%M}", f"{sw.role.engine}:{sw.role.model}", sw.role.variant or "default") if sw else ("", "", "default")
+            current = (format_moment(sw.at), f"{sw.role.engine}:{sw.role.model}", sw.role.variant or "default") if sw else ("", "", "default")
             rc = cfg.role(role)
             toggle = ToggleField(f"Switch the {role} ({rc.engine}:{rc.model}) to another model at a set time", sw is not None)
             on: Callable[[], bool] = lambda t=toggle: t.value  # noqa: E731
@@ -1252,7 +1277,8 @@ class App:
             Command("Check the setup (no model calls)", "c", lambda a: a.act_check(), self.why_config, "check doctor"),
             Command("Record phases finished before agent-bridge", "", lambda a: a.act_phases(), self.why_phases, "phase done migration"),
             Command("Change engines, models and effort", "e", lambda a: a.act_engines(), self.why_engines, "engine model effort opencode claude backend"),
-            Command("Schedule: stop time, model switches per role", "t", lambda a: a.act_schedule(), self.why_engines, "time stop until switch schedule model limit reset"),
+            Command("Usage: turns and cost per role and session", "u", lambda a: a.act_usage(), self.why_config, "cost tokens money spend budget"),
+            Command("Schedule: stop time, model switches per role", "t", lambda a: a.act_schedule(), lambda: None if self.snap.holder and self.snap.cfg else self.why_engines(), "time stop until switch schedule model limit reset"),
             Command("Fresh builder session", "", lambda a: a.act_fresh("builder"), self.why_fresh, "pin rotate"),
             Command("Fresh supervisor session", "", lambda a: a.act_fresh("supervisor"), self.why_fresh, "pin rotate"),
             Command("Fresh planner session", "", lambda a: a.act_fresh("planner"), self.why_fresh, "pin rotate"),
