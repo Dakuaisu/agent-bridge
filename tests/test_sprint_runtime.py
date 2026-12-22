@@ -18,6 +18,7 @@ from agent_bridge.waits import ActiveWait, WaitSpec, begin_wait, check_wait, par
 
 from harness import DONE, make_engine, ok, review_log
 from test_audit import adopt
+from test_limits import needs_tz
 
 
 def test_heredoc_notes_do_not_pause_an_exchange(repo, clock) -> None:
@@ -109,6 +110,7 @@ def test_sandbox_preflight_names_git_metadata_outside_its_roots(repo, clock, mon
     assert str(external) not in sandbox.profile(repo)
 
 
+@needs_tz
 def test_recent_clock_reset_is_not_tomorrow() -> None:
     now = datetime(2026, 11, 29, 21, 42, 5, tzinfo=timezone(timedelta(hours=5, minutes=30)))
     assert parse_reset("You've hit your session limit · resets 9:40pm (Asia/Calcutta)", now) == now
@@ -123,6 +125,7 @@ def test_file_wait_expands_home(tmp_path, monkeypatch, prefix) -> None:
     assert check_wait(wait, now=now, repo=tmp_path / "repo").met
 
 
+@needs_tz
 def test_offset_free_wait_uses_offset_at_target(monkeypatch) -> None:
     zone = ZoneInfo("America/New_York")
     before = datetime(2026, 3, 7, 18, 0, tzinfo=zone)
