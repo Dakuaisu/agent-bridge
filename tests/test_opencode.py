@@ -192,6 +192,26 @@ def test_timeout_aborts_on_the_server(make, api: FakeAPI, tmp_path: Path) -> Non
     assert f"/session/{SES}/abort" in api.posts
 
 
+def test_a_timed_out_turn_reports_its_tool_calls(make, api: FakeAPI, tmp_path: Path) -> None:
+    scenario(tmp_path, [{"lines": turn(tools=True)["lines"][:2], "sleep": 30}])
+    with pytest.raises(Timeout) as e:
+        send(make("builder", port=api.port), timeout=3)
+    assert [c.command for c in e.value.tool_calls] == ["pytest -q"]
+
+
+@pytest.mark.parametrize("child_works,alerts", [(True, 0), (False, 1)])
+def test_a_working_subagent_is_not_quiet(make, api: FakeAPI, tmp_path: Path, monkeypatch, child_works: bool, alerts: int) -> None:
+    scenario(tmp_path, [{"lines": turn()["lines"][:1], "sleep": 30}])
+    backend = make("builder", port=api.port)
+    backend.quiet_after = 0.5
+    part = {"id": "p1", "tool": "bash", "state": {"input": {"command": "ls"}}}
+    monkeypatch.setattr(backend.db, "child_tool_parts", lambda sid, since: [("ses_child", part)] if child_works else [])
+    events: list[Any] = []
+    with pytest.raises(Timeout):
+        backend.send("[bridge] hello", timeout=3, on_event=events.append, cancel=NeverCancel(), on_session=lambda _: None)
+    assert len([e for e in events if "quiet_s" in e.data]) == alerts
+
+
 def test_busy_session_is_aborted_before_sending(make, api: FakeAPI, tmp_path: Path) -> None:
     scenario(tmp_path, [turn("ok")])
     backend = make("builder", port=api.port)

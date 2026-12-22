@@ -210,3 +210,18 @@ def test_usage_view_and_command_add_up(tmp_path: Path, capsys: pytest.CaptureFix
     app = app_for(repo)
     app.key("u")
     assert "old-1" in screen(app)
+
+
+def test_the_dashboard_shows_how_long_a_turn_has_been_quiet(tmp_path: Path) -> None:
+    repo, lock = scenes.running(tmp_path)
+    try:
+        app = app_for(repo)
+        assert app.snap.active is not None
+        now = datetime.now().astimezone()
+        app.watcher._ingest({"kind": "agent", "role": "builder", "type": "tool", "tool": "Bash", "text": "ls", "ts": (now - timedelta(minutes=40)).isoformat()})
+        app.watcher._ingest({"kind": "agent", "role": "builder", "type": "status", "text": "no output for 30 minutes", "ts": now.isoformat()})
+        app.snap = app.watcher.refresh()
+        assert "quiet 40" in screen(app)
+    finally:
+        assert lock is not None
+        lock.release()

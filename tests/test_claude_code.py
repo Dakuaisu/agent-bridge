@@ -154,6 +154,19 @@ def test_timeout_ends_the_process(setup) -> None:
     assert time.monotonic() - started < 15
 
 
+def test_a_timed_out_turn_reports_its_tool_calls_and_its_silence(setup) -> None:
+    make, tmp = setup
+    turn = claude_turn("unused", tools=[{"name": "Bash", "input": {"command": "git reset --hard"}}])
+    scenario(tmp, [{"lines": turn["lines"][:2], "sleep": 30}])
+    builder = make("builder")
+    builder.quiet_after = 0.5
+    events = []
+    with pytest.raises(Timeout) as e:
+        builder.send("[bridge] hello", timeout=3, on_event=events.append, cancel=NeverCancel(), on_session=lambda _: None)
+    assert [c.command for c in e.value.tool_calls] == ["git reset --hard"]
+    assert len([ev for ev in events if "quiet_s" in ev.data]) == 1
+
+
 def test_cancel_ends_the_process(setup) -> None:
     make, tmp = setup
     scenario(tmp, [{"lines": [], "sleep": 30}])
