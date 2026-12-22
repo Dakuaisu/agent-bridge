@@ -8,6 +8,7 @@ import math
 import re
 import tomllib
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from string import Template
 from typing import Any, overload
@@ -58,6 +59,20 @@ def parse_duration(value: object) -> int:
     raise ValueError(f"not a duration: {value!r} (use e.g. 90s, 30m, 3h, 1d, 1h30m)")
 
 
+def parse_local_datetime(value: object) -> datetime:
+    """A moment from "2026-12-02 04:00", "2026-12-02T04:00:00+05:30" or a TOML datetime; no offset means local time."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value.strip())
+        except ValueError:
+            raise ValueError(f"not a date and time: {value!r} (use e.g. \"2026-12-02 04:00\")") from None
+    else:
+        raise ValueError(f"not a date and time: {value!r} (use e.g. \"2026-12-02 04:00\")")
+    return moment.astimezone() if moment.tzinfo is None else moment
+
+
 def format_duration(seconds: int) -> str:
     if seconds % 86400 == 0 and seconds:
         return f"{seconds // 86400}d"
@@ -88,6 +103,14 @@ class RoleConfig:
 
 
 @dataclass(frozen=True)
+class RoleSwitch:
+    """[<role>.after]: from `at` on, the role runs as `role` instead."""
+
+    at: datetime
+    role: RoleConfig
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     name: str
     repo: Path
@@ -108,7 +131,7 @@ class ProjectConfig:
 @dataclass(frozen=True)
 class OpencodeConfig:
     port: int | None = None
-    accept: str = "1.18"
+    accept: str = "*"
 
 
 @dataclass(frozen=True)
@@ -118,6 +141,7 @@ class BudgetConfig:
     max_unchanged_exchanges: int | None = 12
     max_replans_per_phase: int = 3
     max_cost_usd: float | None = None
+    stop_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -158,13 +182,22 @@ class Config:
     rotation: RotationConfig
     safety: SafetyConfig
     notify: NotifyConfig = NotifyConfig()
+    switches: dict[str, RoleSwitch] = field(default_factory=dict)
     source_hash: str | None = field(default=None, compare=False, repr=False)
 
     def role(self, name: str) -> RoleConfig:
         return self.roles[name]
 
+    def role_at(self, name: str, now: datetime) -> RoleConfig:
+        """A role's settings at `now`: [<role>.after] once its time has come, else [<role>]."""
+        switch = self.switches.get(name)
+        if switch is not None and now >= switch.at:
+            return switch.role
+        return self.roles[name]
+
     def uses_opencode(self) -> bool:
-        return any(r.engine == "opencode" for r in self.roles.values())
+        after = [s.role for s in self.switches.values()]
+        return any(r.engine == "opencode" for r in [*self.roles.values(), *after])
 
     def contract_files(self) -> list[Path]:
         """The files whose hashes are approved: the PRD, the rules and this config."""
@@ -254,6 +287,16 @@ class _Table:
             return default
         return value
 
+    def moment(self, key: str) -> datetime | None:
+        self.used.add(key)
+        if key not in self.data:
+            return None
+        try:
+            return parse_local_datetime(self.data[key])
+        except ValueError as e:
+            self._bad(key, str(e))
+            return None
+
     def regex(self, key: str, default: str) -> re.Pattern[str]:
         text = self.get(key, str, default)
         try:
@@ -335,6 +378,7 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
     pt.finish()
 
     roles: dict[str, RoleConfig] = {}
+    switches: dict[str, RoleSwitch] = {}
     for role in ROLES:
         d = ROLE_DEFAULTS[role]
         rt = _Table(top.get(role, dict, {}), role, problems)
@@ -349,13 +393,17 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
             problems.append(f"{role}.variant: Claude Code effort must be one of {', '.join(CLAUDE_EFFORTS)}; got {variant!r}")
             variant = None
         timeout = rt.duration("timeout", parse_duration(d["timeout"]), positive=True)
+        after_data = rt.get("after", dict, None)
         rt.finish()
         roles[role] = RoleConfig(role=role, engine=engine, model=model, variant=variant, timeout=timeout)
+        if after_data is not None and (switch := _role_after(after_data, roles[role], problems)):
+            switches[role] = switch
 
     ot = _Table(top.get("opencode", dict, {}), "opencode", problems)
-    opencode = OpencodeConfig(port=ot.positive_int("port", None), accept=ot.get("accept", str, "1.18"))
+    opencode = OpencodeConfig(port=ot.positive_int("port", None), accept=ot.get("accept", str, "*"))
     ot.finish()
-    if any(r.engine == "opencode" for r in roles.values()) and opencode.port is None:
+    engines_used = [r.engine for r in roles.values()] + [s.role.engine for s in switches.values()]
+    if "opencode" in engines_used and opencode.port is None:
         # A default port could land on another project's server (FillingQA uses 4096).
         problems.append("opencode.port: required when a role uses opencode (one port per project; `init` picks a free one)")
 
@@ -378,6 +426,7 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
         max_unchanged_exchanges=bu.positive_int("max_unchanged_exchanges", 12),
         max_replans_per_phase=bu.positive_int("max_replans_per_phase", 3) or 3,
         max_cost_usd=_positive_number(bu, "max_cost_usd"),
+        stop_at=bu.moment("stop_at"),
     )
     bu.finish()
 
@@ -435,7 +484,29 @@ def config_from_dict(data: dict[str, Any], path: Path) -> Config:
         rotation=rotation,
         safety=safety,
         notify=notify,
+        switches=switches,
     )
+
+
+def _role_after(data: Any, base: RoleConfig, problems: list[str]) -> RoleSwitch | None:
+    where = f"{base.role}.after"
+    t = _Table(data, where, problems)
+    at = t.moment("at")
+    if at is None and not t.has("at"):
+        problems.append(f'{where}.at: missing; when the switch happens, e.g. "2026-12-02 04:00"')
+    engine = t.get("engine", str, base.engine, choices=ENGINES)
+    model = t.get("model", str, "").strip()
+    if not model:
+        problems.append(f"{where}.model: missing; the model the {base.role} switches to")
+    variant = t.get("variant", str, None) or None
+    if engine == "claude-code" and variant is not None and variant not in CLAUDE_EFFORTS:
+        problems.append(f"{where}.variant: Claude Code effort must be one of {', '.join(CLAUDE_EFFORTS)}; got {variant!r}")
+        variant = None
+    timeout = t.duration("timeout", base.timeout, positive=True)
+    t.finish()
+    if at is None or not model:
+        return None
+    return RoleSwitch(at=at, role=RoleConfig(role=base.role, engine=engine, model=model, variant=variant, timeout=timeout))
 
 
 def _positive_number(table: _Table, key: str) -> float | None:
@@ -508,11 +579,12 @@ def render_config_template(
     if uses_opencode and opencode_port is None:
         raise ValueError("a role uses opencode, so an opencode port is required")
     values["opencode_block"] = (
-        f"[opencode]\nport = {opencode_port}                              # one server per project\naccept = \"1.18\""
+        f"[opencode]\nport = {opencode_port}                              # one server per project\n"
+        'accept = "*"                             # any opencode version; or pin one, e.g. "1.19"'
         if uses_opencode
         else "# [opencode]                             # only when a role uses opencode\n"
         "# port = 4099                            # one server per project\n"
-        '# accept = "1.18"'
+        '# accept = "*"                           # any opencode version; or pin one, e.g. "1.19"'
     )
     return Template(text).substitute(values)
 
@@ -571,6 +643,43 @@ def _activate_table(lines: list[str], table: str) -> None:
         if m := pattern.match(line):
             lines[i] = f"{m.group(1)}{m.group(2)}{m.group(3)}"
             return
+
+
+_ACTIVE_KEY = re.compile(r"^\s*[A-Za-z0-9_-]+\s*=")
+
+
+def _split(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").removesuffix("\n").split("\n") if text else []
+
+
+def rewrite_schedule(
+    text: str, *, stop_at: str | None | bool = False, switches: dict[str, dict[str, str | None] | None] | None = None
+) -> str:
+    """Set or clear [budget] stop_at (False leaves it alone) and [<role>.after] for each role in `switches` (None clears it)."""
+    lines = _split(text)
+    if stop_at is not False:
+        _set_key(lines, "budget", "stop_at", toml_str(stop_at) if isinstance(stop_at, str) else None)
+    for role, values in (switches or {}).items():
+        table = f"{role}.after"
+        if values is None:
+            if span := _section(lines, table):
+                start, end = span
+                for i in range(start, end):
+                    if i == start or _ACTIVE_KEY.match(lines[i]):
+                        lines[i] = f"# {lines[i].lstrip()}"
+            continue
+        _activate_table(lines, table)
+        for key in ("at", "engine", "model", "variant"):
+            value = values.get(key)
+            _set_key(lines, table, key, toml_str(value) if value else None)
+    return "\n".join(lines) + "\n"
+
+
+def set_opencode_port(text: str, port: int) -> str:
+    lines = _split(text)
+    _activate_table(lines, "opencode")
+    _set_key(lines, "opencode", "port", str(port))
+    return "\n".join(lines) + "\n"
 
 
 def rewrite_roles(

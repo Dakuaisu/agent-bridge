@@ -204,6 +204,7 @@ class RoleView:
     since: datetime | None = None
     doing: str = ""
     guard: str = ""
+    switch: str = ""
 
 
 @dataclass
@@ -482,8 +483,12 @@ class ProjectWatcher:
             elif st.phase in PLANNER_PHASES:
                 active = "planner"
         out = {}
+        moment = datetime.now().astimezone()
         for role in ROLES:
-            rc = cfg.role(role)
+            rc = cfg.role_at(role, moment)
+            switch = ""
+            if (after := cfg.switches.get(role)) and moment < after.at:
+                switch = f"→ {short_model(after.role.engine_model()).split('/')[-1]} {after.at:%H:%M}"
             guard = ""
             if role == "builder":
                 read_only = "writes"
@@ -504,6 +509,7 @@ class ProjectWatcher:
                 since=since if role == active else None,
                 doing=self._doing.get(role, "") if role == active else "",
                 guard=guard,
+                switch=switch,
             )
         return out
 

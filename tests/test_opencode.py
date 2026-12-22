@@ -125,7 +125,9 @@ def test_version_gate(make, tmp_path: Path) -> None:
     scenario(tmp_path, [], version="1.18.30")
     assert backend.version_check() == "1.18.30"
     scenario(tmp_path, [], version="2.0.1")
-    with pytest.raises(Unsupported, match="not supported; agent-bridge needs 1.18.x"):
+    assert backend.version_check() == "2.0.1"
+    backend.accept = "1.18"
+    with pytest.raises(Unsupported, match="does not match \\[opencode\\] accept = '1.18'"):
         backend.version_check()
     assert version_ok("1.18.30", "1.18") and not version_ok("1.180.1", "1.18") and not version_ok("2.0.0", "1.18")
 
@@ -202,7 +204,7 @@ def test_busy_session_is_aborted_before_sending(make, api: FakeAPI, tmp_path: Pa
 
 def test_unrecognized_flag_is_unsupported(make, api: FakeAPI, tmp_path: Path) -> None:
     scenario(tmp_path, [{"lines": [], "stderr": "ERRORS\n  Unrecognized flag: --attach in command opencode run\n", "exit": 1}])
-    with pytest.raises(Unsupported, match="still 1.18"):
+    with pytest.raises(Unsupported, match="rejected a flag that agent-bridge needs"):
         send(make("builder", port=api.port))
 
 
@@ -223,6 +225,8 @@ def test_server_identity_checks(make, api: FakeAPI) -> None:
     backend = make("builder", port=api.port)
     assert backend.server.ensure() is None
     api.health = {"healthy": True, "version": "2.0.1"}
+    assert backend.server.ensure() is None
+    backend.server.accept = "1.18"
     with pytest.raises(Unsupported, match="server 2.0.1"):
         backend.server.ensure()
     api.health = None

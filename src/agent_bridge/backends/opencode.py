@@ -1,4 +1,4 @@
-"""opencode 1.18.x via `opencode run --attach` to a per-project `opencode serve` (docs/DESIGN.md 4.2).
+"""opencode (any version with `run --attach --dir`) via `opencode run --attach` to a per-project `opencode serve` (docs/DESIGN.md 4.2).
 
 The server routes and the `retry` status shape come from the 1.18.30 binary; anything unexpected in
 a response is treated as "unknown", never as success.
@@ -62,10 +62,10 @@ SESSION_ID = re.compile(r"^ses_[A-Za-z0-9]+$")
 LONG_RETRY = 300
 MESSAGE_ARG_MAX = 128 * 1024 - 1
 _UNRECOGNIZED = re.compile(r"unrecognized flag|unknown argument|unknown option", re.IGNORECASE)
+ANY_VERSION = ("", "*", "any")
 V2_HELP = (
-    "opencode {version} is not supported; agent-bridge needs 1.18.x. On 2.x, `run` has no --attach or --dir, "
-    "the oh-my-openagent plugin cannot load, and Anthropic bills third-party apps from extra usage. Pin it: "
-    "`npm install -g opencode-ai@1.18.30`, and keep \"autoupdate\": false in ~/.config/opencode/opencode.jsonc."
+    "opencode {version} does not match [opencode] accept = {accept!r} in bridge.toml. Install a matching version, "
+    "or set accept = \"*\" to allow any version."
 )
 
 
@@ -81,7 +81,8 @@ def installed_version(binary: str = "opencode") -> str | None:
 
 
 def version_ok(version: str, accept: str) -> bool:
-    return version == accept or version.startswith(accept + ".")
+    accept = accept.strip()
+    return accept.lower() in ANY_VERSION or version == accept or version.startswith(accept + ".")
 
 
 def autoupdate_disabled(path: Path = CONFIG_PATH) -> bool | None:
@@ -96,7 +97,7 @@ def version_warning(binary: str, accept: str) -> str | None:
     """For init/run/check when no role uses opencode: warn early, never fail."""
     version = installed_version(binary)
     if version and not version_ok(version, accept):
-        return f"opencode {version} is installed; agent-bridge accepts {accept}.x, so a role switched to opencode would be refused"
+        return f"opencode {version} is installed; [opencode] accept = {accept!r}, so a role switched to opencode would be refused"
     return None
 
 
@@ -246,7 +247,7 @@ class OpencodeServer:
             raise Unsupported(f"port {self.port} is in use, but not by a healthy opencode server; choose another [opencode] port")
         version = str(data.get("version") or "")
         if version and not version_ok(version, self.accept):
-            raise Unsupported(V2_HELP.format(version=f"server {version}"))
+            raise Unsupported(V2_HELP.format(version=f"server {version}", accept=self.accept))
         return version or "unknown version"
 
     @property
@@ -310,7 +311,7 @@ class OpencodeBackend(Backend):
         repo: Path,
         project: str,
         port: int,
-        accept: str = "1.18",
+        accept: str = "*",
         serve_log: Path,
         billing_mode: str = "subscription",
         binary: str = "opencode",
@@ -343,12 +344,12 @@ class OpencodeBackend(Backend):
 
     def version_check(self) -> str:
         if not Path(self._exe).exists():
-            raise Unsupported(f"`{self.binary}` not found; install opencode 1.18.30 (`npm install -g opencode-ai@1.18.30`)")
+            raise Unsupported(f"`{self.binary}` not found; install opencode (`npm install -g opencode-ai`)")
         version = installed_version(self._exe)
         if not version:
             raise Unsupported("`opencode --version` printed nothing")
         if not version_ok(version, self.accept):
-            raise Unsupported(V2_HELP.format(version=version))
+            raise Unsupported(V2_HELP.format(version=version, accept=self.accept))
         return version
 
     def health_check(self) -> Health:
@@ -534,7 +535,7 @@ class OpencodeBackend(Backend):
                 if resuming and (session_missing(reason) or session_missing(stderr)):
                     raise SessionMissing((reason or stderr)[:400])
                 if _UNRECOGNIZED.search(stderr):
-                    raise Unsupported(f"opencode rejected a flag; is it still 1.18.x? {stderr[:400]}")
+                    raise Unsupported(f"opencode rejected a flag that agent-bridge needs (run --attach --dir --format json --auto): {stderr[:400]}")
                 raise _classified(reason or f"opencode exited {result.returncode} with no result and no stderr", datetime.now().astimezone())
             text = parser.all_text()
             if not text.strip():

@@ -17,7 +17,7 @@ from agent_bridge.backends.base import Backend, BackendError, Unsupported
 from agent_bridge.backends.claude_code import ClaudeCodeBackend
 from agent_bridge.backends.opencode import OpencodeBackend, version_warning
 from agent_bridge.clock import RealClock, iso
-from agent_bridge.config import CONFIG_NAME, ROLES, Config, load_config
+from agent_bridge.config import CONFIG_NAME, ROLES, Config, RoleConfig, load_config
 from agent_bridge.engine import State, new_pending
 from agent_bridge.journal import Journal, read_events
 from agent_bridge.live import foreground_printer
@@ -66,35 +66,36 @@ def load_env_file(path: Path | None) -> dict[str, str]:
 BackendFactory = Callable[[Config, StateDir], dict[str, Backend]]
 
 
-def make_backends(cfg: Config, sd: StateDir) -> dict[str, Backend]:
+def make_backend(cfg: Config, sd: StateDir, rc: RoleConfig) -> Backend:
     env_extra = load_env_file(cfg.project.env_file)
-    builder_on_opencode = cfg.role("builder").engine == "opencode"
-    backends: dict[str, Backend] = {}
-    for role in ROLES:
-        rc = cfg.role(role)
-        common = {"repo": cfg.project.repo, "project": cfg.project.name}
-        if rc.engine == "claude-code":
-            backends[role] = ClaudeCodeBackend(
-                rc,
-                billing_mode=cfg.billing_mode,
-                git_push=cfg.git_push,
-                env_extra=env_extra if role == "builder" else None,
-                sandboxed=role == "builder" and sandbox.applies(cfg.safety.sandbox),
-                sandbox_writable=cfg.safety.sandbox_writable,
-                **common,
-            )
-        else:
-            # One server serves every opencode role, so the env file reaches it if the builder is on opencode.
-            backends[role] = OpencodeBackend(
-                rc,
-                port=cfg.opencode.port or 0,
-                accept=cfg.opencode.accept,
-                serve_log=sd.serve_log,
-                billing_mode=cfg.billing_mode,
-                env_extra=env_extra if builder_on_opencode else None,
-                **common,
-            )
-    return backends
+    builders = [cfg.role("builder"), *([cfg.switches["builder"].role] if "builder" in cfg.switches else [])]
+    builder_on_opencode = any(b.engine == "opencode" for b in builders)
+    common = {"repo": cfg.project.repo, "project": cfg.project.name}
+    if rc.engine == "claude-code":
+        return ClaudeCodeBackend(
+            rc,
+            billing_mode=cfg.billing_mode,
+            git_push=cfg.git_push,
+            env_extra=env_extra if rc.role == "builder" else None,
+            sandboxed=rc.role == "builder" and sandbox.applies(cfg.safety.sandbox),
+            sandbox_writable=cfg.safety.sandbox_writable,
+            **common,
+        )
+    # One server serves every opencode role, so the env file reaches it if the builder is (or will be) on opencode.
+    return OpencodeBackend(
+        rc,
+        port=cfg.opencode.port or 0,
+        accept=cfg.opencode.accept,
+        serve_log=sd.serve_log,
+        billing_mode=cfg.billing_mode,
+        env_extra=env_extra if builder_on_opencode else None,
+        **common,
+    )
+
+
+def make_backends(cfg: Config, sd: StateDir) -> dict[str, Backend]:
+    now = RealClock().now()
+    return {role: make_backend(cfg, sd, cfg.role_at(role, now)) for role in ROLES}
 
 
 _factory: BackendFactory = make_backends
@@ -112,7 +113,10 @@ def build_engine(cfg: Config, sd: StateDir, *, echo: bool = True, live: bool = T
     journal = Journal(sd, clock, echo=echo)
     if live and echo:
         journal.add_listener(foreground_printer())
-    engine = ContractEngine(cfg, sd, journal, _factory(cfg, sd), clock=clock, confirm=confirm, notifier=make_notifier(cfg))
+    engine = ContractEngine(
+        cfg, sd, journal, _factory(cfg, sd), clock=clock, confirm=confirm, notifier=make_notifier(cfg),
+        make_backend=lambda rc: make_backend(cfg, sd, rc),
+    )
     engine.on_complete = lambda eng: _report_on_complete(eng)
     return engine
 

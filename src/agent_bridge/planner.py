@@ -165,6 +165,7 @@ class ContractEngine(Engine):
     # ------------------------------------------------------------------ talking to the planner
 
     def _ask_planner(self, blocks: list[Block], heading: str) -> PlannerOutput | int | None:
+        self._apply_switch("planner")
         backend = self.backends["planner"]
         rotate_reason = self.st.rotate.pop("planner", None)
         if rotate_reason:

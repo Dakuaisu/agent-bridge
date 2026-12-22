@@ -149,6 +149,26 @@ Optional settings in `bridge.toml`; each is in the template that `init` writes:
   `_MESSAGE`, `_PROJECT` and `_REPO`. For example, curl to ntfy.sh for your phone.
 - `[budget] max_cost_usd`: a finite, positive amount at the engines' API prices. The bridge
   counts usage already reported by failed turns too. `status` and the report show the total.
+- `[budget] stop_at = "2026-12-02 04:00"`: pause the run at that local time (or give an
+  offset, `"2026-12-02T04:00:00+05:30"`). The turn in progress finishes first; sleeps and waits
+  wake up for it. Move or remove it to continue past that time.
+- `[builder.after]`, `[supervisor.after]`, `[planner.after]`: from `at` on, that role runs on
+  another engine or model, for example Claude Code until your subscription limit resets and then
+  another model. `agent-bridge schedule` (UI: `t`) sets them for you:
+
+  ```toml
+  [builder.after]
+  at = "2026-12-02 04:00"
+  engine = "opencode"        # default: the [builder] engine
+  model = "openai/astra"
+  # variant = "high"
+  ```
+
+  The switch happens at that role's next turn (a turn in progress finishes first) in a fresh
+  session with a handoff note. A usage-limit sleep of that role ends at `at` rather than at the
+  limit's reset. An opencode target needs `[opencode] port`.
+- `[opencode] accept`: `"*"` (the default) runs with any installed opencode version; set
+  `"1.19"` to pin one.
 - `[safety] sandbox`: `auto` (the default) sandboxes a Claude Code builder on macOS;
   `sandbox_writable` adds folders it may write to. `check` and `run` warn if a linked
   worktree or separate Git directory needs additional owner-configured access.

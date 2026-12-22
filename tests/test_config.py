@@ -137,7 +137,7 @@ def test_opencode_role_requires_an_explicit_port(repo: Path) -> None:
     with pytest.raises(ConfigError, match="opencode.port: required"):
         load_config(write(repo, "version = 1\n[builder]\nengine = 'opencode'\n"))
     cfg = load_config(write(repo, "version = 1\n[builder]\nengine = 'opencode'\n[opencode]\nport = 4110\n"))
-    assert cfg.uses_opencode() and cfg.opencode.port == 4110 and cfg.opencode.accept == "1.18"
+    assert cfg.uses_opencode() and cfg.opencode.port == 4110 and cfg.opencode.accept == "*"
 
 
 def test_engine_model_normalization(repo: Path) -> None:

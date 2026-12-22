@@ -38,6 +38,13 @@ model = $builder_model                   # on opencode, a bare id gets "anthropi
 $builder_variant_line
 timeout = $builder_timeout
 
+# [builder.after]                        # from this local time on, the builder switches model (fresh session, handoff note);
+#                                        # [supervisor.after] and [planner.after] work the same way
+# at = "2026-12-02 04:00"
+# engine = "opencode"                    # default: the [builder] engine
+# model = "openai/astra"
+# variant = "high"
+
 $opencode_block
 
 [billing]
@@ -52,6 +59,7 @@ max = "24h"                              # longest WAIT before the supervisor ge
 [budget]                                 # reaching a cap pauses the run with a summary
 # max_exchanges = 300                    # per `run` invocation
 # max_wall_time = "72h"                  # per `run` invocation, waits included
+# stop_at = "2026-12-02 04:00"           # pause at this local time (after the turn in progress)
 max_unchanged_exchanges = 12             # consecutive exchanges with no repo change, outside waits
 max_replans_per_phase = 3
 # max_cost_usd = 50                      # per `run` invocation, at the engines' API prices (not your subscription bill)

@@ -41,7 +41,7 @@ from agent_bridge.backends.base import (
     select_text,
 )
 from agent_bridge.clock import Clock, RealClock, iso
-from agent_bridge.config import Config, format_duration
+from agent_bridge.config import Config, RoleConfig, format_duration
 from agent_bridge.journal import Journal
 from agent_bridge.protocol import Block, SupervisorOutput, parse_builder, parse_supervisor, render
 from agent_bridge.repo import Repo, Snapshot, attribution_problems
@@ -195,8 +195,10 @@ class Engine:
         on_complete: Callable[[Engine], None] | None = None,
         pid_start: Callable[[int], str | None] = pid_start_time,
         notifier: Callable[[str, str, str], None] | None = None,
+        make_backend: Callable[[RoleConfig], Backend] | None = None,
     ) -> None:
         self.cfg = cfg
+        self.make_backend = make_backend
         self.sd = sd
         self.j = journal
         self.backends = backends
@@ -274,6 +276,41 @@ class Engine:
         self.backends[role].start_session(self._title(role))
         self.j.event("session_retired", role=role, id=old, reason=reason)
         return old
+
+    def _session_model(self, session_id: str) -> str | None:
+        registry = read_json(self.sd.sessions, default=[]) or []
+        return next((e.get("model") for e in reversed(registry) if e.get("id") == session_id), None)
+
+    def _pending_switch(self, role: str) -> datetime | None:
+        """When [<role>.after] takes over, if the role is not on it yet."""
+        after = self.cfg.switches.get(role)
+        if after is None or self.make_backend is None or role not in self.backends or self.backends[role].cfg == after.role:
+            return None
+        return after.at
+
+    def _apply_switch(self, role: str) -> None:
+        """From [<role>.after].at on, the role runs on its settings, in a fresh session with a handoff note."""
+        after = self.cfg.switches.get(role)
+        if after is None or role not in self.backends or self.now() < after.at:
+            return
+        previous = self.backends[role]
+        if previous.cfg != after.role:
+            if self.make_backend is None:
+                return
+            backend = self.make_backend(after.role)
+            backend.on_process = self._track_agent
+            backend.start_session(self._title(role))
+            self.backends[role] = backend
+            self.enforcement[role] = backend.capabilities().read_only
+            self.j.review(f"{role.upper()} SWITCHED", f"{previous.describe()} -> {backend.describe()} ([{role}.after] at {after.at:%Y-%m-%d %H:%M})")
+            self.j.console(f"[{self.now():%H:%M:%S}] {role} switched to {backend.describe()} ([{role}.after])")
+        backend = self.backends[role]
+        info = self.st.sessions.get(role) or {}
+        if info.get("id") and not info.get("closed"):
+            model = self._session_model(info["id"])
+            if model is not None and model != backend.cfg.engine_model():
+                self.st.rotate[role] = f"switched from {model} to {backend.cfg.engine_model()} ([{role}.after])"
+                self.save()
 
     # ------------------------------------------------------------------ owner input
 
@@ -377,6 +414,8 @@ class Engine:
             self._end_leftover_agent()
         except PidProbeError as e:
             return self.pause("leftover agent", f"{e}. The old turn was not resent; check the process before resuming.")
+        for role in self.cfg.switches:
+            self._apply_switch(role)
         self._verify_sessions()
         self._recover_in_flight()
         self.j.event("run_start", phase=self.st.phase, exchange=self.st.exchange, limit=exchanges)
@@ -517,16 +556,22 @@ class Engine:
             self.j.event("recovered", role="supervisor", reason="the bridge stopped during a supervisor turn")
 
     def _wall_time_left(self) -> float:
-        limit = self.cfg.budget.max_wall_time
-        if limit is None:
-            return float("inf")
-        return limit - (self.clock.monotonic() - self._run_started)
+        """Seconds until max_wall_time or stop_at, whichever comes first; sleeps and waits wake up for it."""
+        b = self.cfg.budget
+        left = float("inf")
+        if b.max_wall_time is not None:
+            left = b.max_wall_time - (self.clock.monotonic() - self._run_started)
+        if b.stop_at is not None:
+            left = min(left, (b.stop_at - self.now()).total_seconds())
+        return left
 
     def _budget_cap(self) -> str | None:
         b = self.cfg.budget
         if b.max_exchanges is not None and self._replies_this_run >= b.max_exchanges and self.st.phase == "SUPERVISOR_TURN":
             return f"max_exchanges reached: {self._replies_this_run} exchanges in this run"
-        if b.max_wall_time is not None and self._wall_time_left() <= 0:
+        if b.stop_at is not None and self.now() >= b.stop_at:
+            return f"stop_at reached: {b.stop_at:%Y-%m-%d %H:%M}. Move or remove [budget] stop_at in bridge.toml to continue"
+        if b.max_wall_time is not None and self.clock.monotonic() - self._run_started >= b.max_wall_time:
             return f"max_wall_time reached: {format_duration(b.max_wall_time)} since this run started"
         if b.max_cost_usd is not None and self._run_cost >= b.max_cost_usd:
             return f"max_cost_usd reached: ${self._run_cost:.2f} of usage in this run, at API prices (cap ${b.max_cost_usd:.2f})"
@@ -559,6 +604,7 @@ class Engine:
         return []
 
     def _builder_turn(self) -> int | None:
+        self._apply_switch("builder")
         p = self.st.pending or new_pending()
         rotate_reason = self.st.rotate.pop("builder", None)
         if rotate_reason:
@@ -938,6 +984,7 @@ class Engine:
 
     def _supervisor_turn(self) -> int | None:
         st = self.st
+        self._apply_switch("supervisor")
         backend = self.backends["supervisor"]
         review = st.review or {}
         if raw := review.get("confirmation"):
@@ -1400,6 +1447,8 @@ class Engine:
                 reset = self.now() + timedelta(seconds=min(LIMIT_UNKNOWN_START * 2 ** (n - 1), LIMIT_UNKNOWN_MAX))
             if reset is not None:
                 until = max(reset, self.now()) + timedelta(seconds=RESET_MARGIN)
+                if (switch := self._pending_switch(role)) is not None and switch < until:
+                    until = max(switch, self.now())
                 slept = st.counters.get("limit_sleep_s", 0) + (until - self.now()).total_seconds()
                 if slept > LIMIT_SLEEP_CAP:
                     return self.pause("limits", f"{role}: usage limits kept the run asleep for more than 48 hours; last: {e}")

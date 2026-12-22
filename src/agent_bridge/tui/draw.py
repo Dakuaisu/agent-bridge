@@ -152,6 +152,9 @@ def header(cv: Canvas, snap: Snapshot | None, view: View, title: str | None = No
         cost = (st.usage or {}).get("cost_usd")
         if cost:
             right.append((f"  ${cost:.2f}", T.FAINT))
+        stop = snap.cfg.budget.stop_at if snap.cfg else None
+        if stop:
+            right.append((f"  stops {stop:%m-%d %H:%M}", T.WARN))
     right.append((f"  {datetime.now():%H:%M:%S} ", T.FAINT))
     rw = sum(width(p[0]) for p in right)
     limit = cv.w - rw - 2
@@ -237,6 +240,8 @@ def pod(cv: Canvas, y: int, x: int, h: int, w: int, rv: RoleView, view: View) ->
     model = [(ENGINE_LABEL.get(rv.engine, rv.engine), T.DIM), ("  ", T.DIM), (short_model(rv.model), T.BRIGHT.b())]
     if rv.variant:
         model.append((f"  {rv.variant}", Style(colour)))
+    if rv.switch:
+        model.append((f"  {rv.switch}", T.WARN))
     rows.append(model)
     rows.append([_read_only_part(rv)])
     if rv.active:

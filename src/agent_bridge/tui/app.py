@@ -84,6 +84,7 @@ DASHBOARD
   p      the owner-review report
   l      logs: transcript, alerts, console, events
   e      change engines, models and effort (Claude Code, opencode) per role
+  t      schedule: a time to stop, and times the builder, supervisor or planner switch model
   ↑ ↓ PgUp PgDn   scroll the stream; End follows it live again
   w      wrap long stream lines
   :      every command (also ctrl-p)
@@ -368,6 +369,7 @@ class App:
             "l": self.act_logs,
             "c": self.act_check,
             "e": self.act_engines,
+            "t": self.act_schedule,
             "n": self.act_new,
             "q": self.act_quit,
         }
@@ -991,6 +993,71 @@ class App:
             )
         )
 
+    def act_schedule(self) -> None:
+        if not self.guard(self.why_engines):
+            return
+        cfg = self.snap.cfg
+        assert cfg is not None
+        current_stop = f"{cfg.budget.stop_at:%Y-%m-%d %H:%M}" if cfg.budget.stop_at else ""
+        stop = LineField("Stop at", current_stop, placeholder="04:00 (the next one), 2026-12-02 04:00, or empty: no stop")
+        sections: dict[str, tuple[ToggleField, LineField, LineField, ChoiceField, tuple[str, str, str]]] = {}
+        fields: list[Any] = [stop]
+        for role in ("builder", "supervisor", "planner"):
+            sw = cfg.switches.get(role)
+            current = (f"{sw.at:%Y-%m-%d %H:%M}", f"{sw.role.engine}:{sw.role.model}", sw.role.variant or "default") if sw else ("", "", "default")
+            rc = cfg.role(role)
+            toggle = ToggleField(f"Switch the {role} ({rc.engine}:{rc.model}) to another model at a set time", sw is not None)
+            on: Callable[[], bool] = lambda t=toggle: t.value  # noqa: E731
+            at = LineField(f"{role.capitalize()} at", current[0], placeholder="04:00 (the next one) or 2026-12-02 04:00", when=on)
+            to = LineField(f"{role.capitalize()} to", current[1], placeholder="opencode:openai/astra", when=on)
+            options = ["default", *CLAUDE_EFFORTS]
+            if current[2] not in options:
+                options.append(current[2])
+            effort = ChoiceField("Effort", options, index=options.index(current[2]), when=on)
+            sections[role] = (toggle, at, to, effort, current)
+            fields += [toggle, at, to, effort]
+        fields.append(NoteField(
+            "A switch starts a fresh session for that role with a handoff note; a turn in progress finishes first, and a "
+            "usage-limit sleep ends at the switch time. bridge.toml is part of the contract: the change is recorded and re-approved.",
+            T.FAINT,
+        ))
+        repo = str(self.repo)
+
+        def go(form: Form, app: App) -> None:
+            argv = ["schedule"]
+            if stop.value.strip() != current_stop:
+                argv += ["--stop-at", stop.value.strip() or "none"]
+            for role, (toggle, at, to, effort, current) in sections.items():
+                if not toggle.value:
+                    if current[0]:
+                        argv.append(f"--no-{role}-switch")
+                    continue
+                if (at.value.strip(), to.value.strip(), effort.value) == current:
+                    continue
+                if not at.value.strip() or not to.value.strip():
+                    form.error = f"the {role} switch needs a time and an ENGINE:MODEL"
+                    return
+                engine, sep, model = to.value.strip().partition(":")
+                if not sep or engine not in ENGINES or not model:
+                    form.error = f"{role.capitalize()} to: write ENGINE:MODEL, with ENGINE one of {', '.join(ENGINES)}"
+                    return
+                argv += [f"--{role}-switch-at", at.value.strip(), f"--{role}-switch-to", to.value.strip(), f"--{role}-switch-effort", effort.value]
+            if argv == ["schedule"]:
+                form.error = "nothing changed"
+                return
+            app.close(form)
+            app.launch("schedule", [*argv, "--repo", repo])
+
+        self.push(
+            Form(
+                "SCHEDULE",
+                fields,
+                [Button("Save", go), Button("Cancel", lambda f, a: a.close(f))],
+                width=96,
+                accent=87,
+            )
+        )
+
     def act_fresh(self, role: str) -> None:
         if not self.guard(self.why_fresh):
             return
@@ -1185,6 +1252,7 @@ class App:
             Command("Check the setup (no model calls)", "c", lambda a: a.act_check(), self.why_config, "check doctor"),
             Command("Record phases finished before agent-bridge", "", lambda a: a.act_phases(), self.why_phases, "phase done migration"),
             Command("Change engines, models and effort", "e", lambda a: a.act_engines(), self.why_engines, "engine model effort opencode claude backend"),
+            Command("Schedule: stop time, model switches per role", "t", lambda a: a.act_schedule(), self.why_engines, "time stop until switch schedule model limit reset"),
             Command("Fresh builder session", "", lambda a: a.act_fresh("builder"), self.why_fresh, "pin rotate"),
             Command("Fresh supervisor session", "", lambda a: a.act_fresh("supervisor"), self.why_fresh, "pin rotate"),
             Command("Fresh planner session", "", lambda a: a.act_fresh("planner"), self.why_fresh, "pin rotate"),

@@ -6,6 +6,7 @@ import argparse
 import difflib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BufferedReader
 from pathlib import Path
 from typing import Any
@@ -794,6 +795,135 @@ def _change_engines_owned(cfg: Config, sd: StateDir, wanted: _EngineChanges) -> 
     return EXIT_OK
 
 
+def _when(value: str, flag: str) -> str:
+    """bridge.toml text for a time: "HH:MM" is the next time the clock reads it; a date and time is kept."""
+    from agent_bridge.config import parse_local_datetime
+
+    text = value.strip()
+    if m := re.fullmatch(r"(\d{1,2}):(\d{2})", text):
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour > 23 or minute > 59:
+            raise runtime.UsageError(f"{flag}: {value!r} is not a time of day")
+        current = now()
+        moment = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if moment <= current:
+            moment += timedelta(days=1)
+        return f"{moment:%Y-%m-%d %H:%M}"
+    try:
+        moment = parse_local_datetime(text)
+    except ValueError:
+        raise runtime.UsageError(f'{flag}: {value!r} is not a time; use "04:00" or "2026-12-02 04:00"') from None
+    if datetime.fromisoformat(text).tzinfo is not None:
+        return text
+    return f"{moment:%Y-%m-%d %H:%M}" + (f":{moment:%S}" if moment.second else "")
+
+
+def _schedule_lines(cfg: Config) -> list[str]:
+    stop = cfg.budget.stop_at
+    lines = [f"{'stop at:':<12} {f'{stop:%Y-%m-%d %H:%M}' if stop else 'not set (runs until PROJECT COMPLETE or a pause)'}"]
+    for role in ROLES:
+        b = cfg.role(role)
+        lines.append(f"{role + ':':<12} {b.engine} {b.engine_model()}" + (f" (effort {_effort_text(b.variant)})" if b.variant else ""))
+        if after := cfg.switches.get(role):
+            r = after.role
+            lines.append(f"{'  from':<12} {after.at:%Y-%m-%d %H:%M}: {r.engine} {r.engine_model()}" + (f" (effort {_effort_text(r.variant)})" if r.variant else ""))
+    return lines
+
+
+def _switch_flags(a: argparse.Namespace, role: str) -> tuple[str | None, str | None, str | None]:
+    return getattr(a, f"{role}_switch_at"), getattr(a, f"{role}_switch_to"), getattr(a, f"{role}_switch_effort")
+
+
+def cmd_schedule(a: argparse.Namespace) -> int:
+    _, cfg, sd = load_project(a)
+    changing = a.stop_at is not None
+    for role in ROLES:
+        setting = any(v is not None for v in _switch_flags(a, role))
+        removing = getattr(a, f"no_{role}_switch")
+        if setting and removing:
+            raise runtime.UsageError(f"--no-{role}-switch cannot be combined with the other --{role}-switch flags")
+        changing = changing or setting or removing
+    if not changing:
+        for line in _schedule_lines(cfg):
+            print(line)
+        print('\nchange with, for example: agent-bridge schedule --stop-at 04:00 --supervisor-switch-at 04:00 --supervisor-switch-to opencode:openai/astra   (UI: t)')
+        return EXIT_OK
+    try:
+        lock = runtime.acquire_project_lock(sd, ["schedule"])
+    except LockHeld as held:
+        raise runtime.UsageError(f"a bridge is running (pid {held.info.get('pid', '?')}); stop it first: a run reads bridge.toml only when it starts") from None
+    with lock:
+        return _change_schedule_owned(_locked_config(cfg.path, sd), sd, a)
+
+
+def _change_schedule_owned(cfg: Config, sd: StateDir, a: argparse.Namespace) -> int:
+    import tomllib
+
+    from agent_bridge.config import config_from_dict, rewrite_schedule, set_opencode_port
+
+    original = cfg.path.read_text(encoding="utf-8")
+    stop: str | None | bool = False
+    if a.stop_at is not None:
+        stop = None if a.stop_at.strip().lower() in ("", "none", "off") else _when(a.stop_at, "--stop-at")
+    switches: dict[str, dict[str, str | None] | None] = {}
+    needs_port = False
+    for role in ROLES:
+        switch_at, switch_to, switch_effort = _switch_flags(a, role)
+        if getattr(a, f"no_{role}_switch"):
+            switches[role] = None
+            continue
+        if switch_at is None and switch_to is None and switch_effort is None:
+            continue
+        current = cfg.switches.get(role)
+        at = _when(switch_at, f"--{role}-switch-at") if switch_at is not None else (f"{current.at:%Y-%m-%d %H:%M}" if current else None)
+        if switch_to is not None:
+            engine, sep, model = switch_to.partition(":")
+            if not sep or engine not in ENGINES or not model.strip():
+                raise runtime.UsageError(f"--{role}-switch-to: write ENGINE:MODEL, with ENGINE one of {', '.join(ENGINES)}")
+            model = model.strip()
+        elif current:
+            engine, model = current.role.engine, current.role.model
+        else:
+            engine = model = ""
+        if at is None or not model:
+            raise runtime.UsageError(f"a new {role} switch needs both --{role}-switch-at and --{role}-switch-to")
+        if switch_effort is not None:
+            variant = None if switch_effort == "default" else switch_effort
+        else:
+            variant = current.role.variant if current and (current.role.engine, current.role.model) == (engine, model) else None
+        switches[role] = {"at": at, "engine": engine, "model": model, "variant": variant}
+        needs_port = needs_port or engine == "opencode"
+    port = pick_port(repo=sd.repo) if needs_port and cfg.opencode.port is None else None
+    text = rewrite_schedule(original, stop_at=stop, switches=switches)
+    if port is not None:
+        text = set_opencode_port(text, port)
+    try:
+        new_cfg = config_from_dict(tomllib.loads(text), cfg.path)
+    except tomllib.TOMLDecodeError as e:
+        raise runtime.UsageError(f"could not rewrite {cfg.path.name}: {e}; edit it by hand") from None
+    except ConfigError as e:
+        raise runtime.UsageError("; ".join(e.problems)) from None
+    if _schedule_lines(new_cfg) == _schedule_lines(cfg) and new_cfg.opencode.port == cfg.opencode.port:
+        print("nothing to change: the schedule is already set that way")
+        return EXIT_OK
+    st = State.load(sd.state)
+    drift_before = contract.drifted(cfg, st.contract.get("hashes", {})) if st.contract else []
+    atomic_write_text(cfg.path, text, root=sd.repo)
+    for line in _schedule_lines(new_cfg):
+        print(line)
+    if port is not None:
+        print(f"{'opencode:':<12} port {port}")
+    if st.contract:
+        if drift_before:
+            print(f"the contract also changed elsewhere since its approval ({', '.join(drift_before)}): review it, then `agent-bridge approve --reapprove`")
+        else:
+            engine = runtime.build_engine(new_cfg, sd, live=False, echo=False)
+            summary = "; ".join(" ".join(line.split()) for line in _schedule_lines(new_cfg))
+            for line in engine.reapprove_contract(title="Schedule changed by the owner", reason=f"Schedule: {summary}.", via="agent-bridge schedule"):
+                print(line)
+    return EXIT_OK
+
+
 def cmd_ui(a: argparse.Namespace) -> int:
     if a.config is not None:
         raise runtime.UsageError("ui discovers bridge.toml in the selected project; --config is supported by the CLI commands only")
@@ -1066,6 +1196,14 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{role}-effort", metavar="VALUE",
             help=f"effort for the {role}: Claude Code ({', '.join(CLAUDE_EFFORTS)}) or an opencode variant; 'default' clears",
         )
+
+    p = command("schedule", cmd_schedule, "show or change when the run stops and when a role switches model")
+    p.add_argument("--stop-at", metavar="WHEN", help='pause the run at this time: "04:00" (the next one), "2026-12-02 04:00", or none')
+    for role in ROLES:
+        p.add_argument(f"--{role}-switch-at", metavar="WHEN", help=f"from this time on, the {role} uses --{role}-switch-to")
+        p.add_argument(f"--{role}-switch-to", metavar="ENGINE:MODEL", help=f"the {role}'s engine and model after the switch")
+        p.add_argument(f"--{role}-switch-effort", metavar="VALUE", help=f"the {role}'s effort after the switch; 'default' clears")
+        p.add_argument(f"--no-{role}-switch", action="store_true", help=f"remove the {role}'s switch")
 
     p = command("ui", cmd_ui, "the terminal UI; `agent-bridge` with no arguments opens it too")
     p.add_argument("--all", action="store_true", help="start on the list of all projects (ctrl-a)")
