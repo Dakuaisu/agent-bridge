@@ -206,6 +206,13 @@ def test_review_and_template(repo: Path, fakes: Fakes, capsys: pytest.CaptureFix
     assert run("review", "--repo", str(repo), "--template", "docs/OWNER_REVIEW.md") == 2
 
 
+def test_a_text_file_that_cannot_be_read_is_a_usage_error(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    (repo / "bridge.toml").write_text("version = 1\n")
+    missing = repo / "missing.md"
+    assert run("say", f"@{missing}", "--repo", str(repo)) == 2
+    assert f"cannot read {missing}" in capsys.readouterr().err
+
+
 def test_pin_checks_the_session_directory(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
     (repo / "bridge.toml").write_text("version = 1\n")
     fakes.directory = "/Users/someone/OtherProject"
