@@ -34,6 +34,8 @@ class UsageError(Exception):
 
 def find_repo(path: Path | None) -> Path:
     start = Path(path or os.getcwd()).resolve()
+    if not start.is_dir():
+        raise UsageError(f"{start} is not a directory")
     top = Repo(start).toplevel()
     if top is None:
         raise UsageError(f"{start} is not inside a git repository (run `git init` first, or pass --repo)")

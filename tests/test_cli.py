@@ -230,6 +230,14 @@ def test_pin_checks_the_session_directory(repo: Path, fakes: Fakes, capsys: pyte
     assert "builder" not in State.load(StateDir(repo).state).rotate
 
 
+def test_repo_must_be_a_directory(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for path in (repo / "missing", repo / "README.md"):
+        if path.name == "README.md":
+            path.write_text("a file\n")
+        assert run("status", "--repo", str(path)) == 2
+        assert f"{path.resolve()} is not a directory" in capsys.readouterr().err
+
+
 def test_logs_report_and_check(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
     contract_files(repo)
     (repo / "bridge.toml").write_text("version = 1\n[project]\nname = 'demo'\n[safety]\ncaffeinate = false\n")
