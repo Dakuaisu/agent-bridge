@@ -344,6 +344,7 @@ class Engine:
             pending = self.st.wait.get("pending") or pending
             self.st.wait = None
         self.st.pending = pending
+        self.st.sleep = None
         self.st.phase = "BUILDER_TURN"
         self.save()
         self.j.event("kickoff", origin=origin, text=text)
