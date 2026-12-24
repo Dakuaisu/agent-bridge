@@ -709,6 +709,7 @@ class ContractEngine(Engine):
         if self.st.phase == "PAUSED":
             self.st.pause = None
             unlink(self.sd.repo, self.sd.paused)
+        self.st.sleep = None
         self.st.phase = "REPLANNING"
         self.save()
         self.j.event("decide", doc=self.rel(doc), auto_approve=auto_approve)

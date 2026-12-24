@@ -13,6 +13,18 @@ from agent_bridge.statedir import InboxItem
 from harness import DONE, events, make_engine
 
 
+def test_a_kickoff_ends_a_sleep(repo: Path, clock: FakeClock) -> None:
+    eng = make_engine(repo, clock, builder=[TransientError("retry")], supervisor=[], toml="[budget]\nmax_wall_time = '7s'\n")
+    eng.kickoff("go")
+    assert eng.run() == EXIT_PAUSED
+    assert State.load(eng.sd.state).sleep is not None
+
+    eng.kickoff("now")
+
+    saved = State.load(eng.sd.state)
+    assert (saved.phase, saved.sleep) == ("BUILDER_TURN", None)
+
+
 @pytest.mark.parametrize("phase", ["WAITING", "SLEEPING"])
 def test_wall_budget_pauses_and_preserves_an_active_delay(repo: Path, clock: FakeClock, phase: str) -> None:
     if phase == "WAITING":
