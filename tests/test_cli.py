@@ -218,6 +218,9 @@ def test_pin_checks_the_session_directory(repo: Path, fakes: Fakes, capsys: pyte
     assert run("pin", "--supervisor", "unknown", "--force", "--repo", str(repo)) == 0
     assert run("pin", "--new-builder", "--repo", str(repo)) == 0
     assert State.load(StateDir(repo).state).sessions["builder"]["closed"] is True
+    fakes.directory = str(repo.resolve())
+    assert run("pin", "--builder", "ses_mine", "--repo", str(repo)) == 0
+    assert "builder" not in State.load(StateDir(repo).state).rotate
 
 
 def test_logs_report_and_check(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:

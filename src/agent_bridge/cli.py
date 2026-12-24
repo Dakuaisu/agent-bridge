@@ -622,6 +622,7 @@ def _pin_owned(a: argparse.Namespace, cfg: Config, sd: StateDir) -> int:
         if directory is not None and directory not in expected:
             raise runtime.UsageError(f"{role}: session {sid} belongs to {directory}, not this repo; refusing to pin it")
         st.sessions[role] = {"engine": backend.engine, "id": sid, "started": iso(now()), "closed": False, "adopted": True, "needs_role": role == "supervisor"}
+        st.rotate.pop(role, None)  # queued for the previous session; it would retire this one
         registry = read_json(sd.sessions, default=[]) or []
         registry.append({"role": role, "engine": backend.engine, "id": sid, "title": "(pinned)", "directory": directory, "created": iso(now()), "retired": None, "adopted": True})
         atomic_write_json(sd.sessions, registry, root=sd.repo)
