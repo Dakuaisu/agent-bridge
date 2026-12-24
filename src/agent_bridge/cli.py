@@ -43,7 +43,10 @@ def now() -> datetime:
 
 def read_text_arg(value: str) -> str:
     if value.startswith("@"):
-        return Path(value[1:]).read_text(encoding="utf-8")
+        try:
+            return Path(value[1:]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            raise runtime.UsageError(f"cannot read {value[1:]}: {e}") from None
     return value
 
 
