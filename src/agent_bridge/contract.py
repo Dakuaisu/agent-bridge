@@ -501,10 +501,14 @@ def ensure_agents_symlink(repo: Path, rules: Path) -> str:
     return "created"
 
 
+def gitignore_entries(repo: Path) -> set[str]:
+    return {line.strip().strip("/") for line in _read(repo / ".gitignore").splitlines()}
+
+
 def ensure_gitignore(repo: Path, entries: tuple[str, ...] = (".bridge/",)) -> bool:
     path = repo / ".gitignore"
     text = _read(path)
-    present = {line.strip().strip("/") for line in text.splitlines()}
+    present = gitignore_entries(repo)
     missing = [e for e in entries if e.strip("/") not in present]
     if not missing:
         return False

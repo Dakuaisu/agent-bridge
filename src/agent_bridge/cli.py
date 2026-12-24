@@ -1087,7 +1087,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     print(f"git push:     {push_protection(cfg, engine)}")
     print(f"verify:       {'`' + cfg.project.verify + '` after every builder turn' if cfg.project.verify else 'not set: the supervisor has no test run of its own (project.verify)'}")
     print(f"notify:       {notify_summary(cfg)}")
-    ignored = ".bridge/" in (repo / ".gitignore").read_text() if (repo / ".gitignore").exists() else False
+    ignored = ".bridge" in contract.gitignore_entries(repo)
     print(f".gitignore:   {'ignores .bridge/' if ignored else 'does not ignore .bridge/ (init adds it)'}")
     agents = repo / "AGENTS.md"
     print(f"AGENTS.md:    {'symlink to ' + os.readlink(agents) if agents.is_symlink() else 'regular file' if agents.exists() else 'missing'}")
