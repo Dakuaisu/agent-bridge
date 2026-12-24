@@ -162,8 +162,9 @@ def addressed_decisions(text: str) -> set[str]:
         answer = body.strip()
         if not answer or re.search(r"(?im)^\s*(?:Decision:\s*)?(?:<|accept as is\s*\||defer\b|pending\b|still blocked\b|TBD\b)", answer):
             continue
-        if m := re.search(r"\bDEC-\d+\b", title):
-            addressed.add(m[0])
+        # The template ends each heading with the item's own ID; the title before it may name other decisions.
+        if m := re.search(r"\((DEC-\d+)\b[^()]*\)\s*$", title) or re.search(r"\b(DEC-\d+)\b", title):
+            addressed.add(m[1])
     return addressed
 
 

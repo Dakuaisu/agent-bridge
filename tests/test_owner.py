@@ -119,6 +119,13 @@ def test_open_items_use_status_and_keep_escaped_pipes(tmp_path: Path) -> None:
     assert [item.title for item in items[-2:]] == ["unresolved A | B", "ends with |"]
 
 
+def test_an_answer_counts_for_its_own_decision() -> None:
+    template = "## D1 — Supersede DEC-003's cache choice (DEC-007, docs/DECISIONS.md:40)\n\nDecision: accept as is\n"
+    assert owner.addressed_decisions(template) == {"DEC-007"}
+    by_hand = "## D1 — Accept DEC-010\n\nDecision: accept as is\n"
+    assert owner.addressed_decisions(by_hand) == {"DEC-010"}
+
+
 def test_todo_and_template(tmp_path: Path) -> None:
     (tmp_path / "L.md").write_text(LEDGER)
     (tmp_path / "O.md").write_text(OPEN)
