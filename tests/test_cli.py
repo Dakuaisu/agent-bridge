@@ -257,6 +257,10 @@ def test_logs_report_and_check(repo: Path, fakes: Fakes, capsys: pytest.CaptureF
     check = capsys.readouterr().out
     assert "supervisor:   fake claude-fable-5-1 (fake 1.0); read-only: enforced: --tools Read,Grep,Glob" in check
     assert "contract:     approved" in check and "git identity: Test Owner <owner@example.invalid>" in check
+    for line, expected in (("/.bridge", "ignores .bridge/"), ("# not .bridge/ yet", "does not ignore .bridge/")):
+        (repo / ".gitignore").write_text(f"{line}\n")
+        run("check", "--repo", str(repo))
+        assert f".gitignore:   {expected}" in capsys.readouterr().out
 
 
 def test_bad_config_is_a_usage_error(repo: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
